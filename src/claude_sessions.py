@@ -1108,6 +1108,114 @@ def path_size(p: Path) -> int:
         return 0
 
 
+# ── transcripts ────────────────────────────────────────────────────────────
+#
+# `quarry cat` prints a session or a chat as readable text. Both sources store a
+# message as a list of content blocks, so both reduce to one stream of
+# (role, kind, text, timestamp) events and one formatter prints them. With color
+# off the output is Markdown: a turn opens with a `##` heading, thinking is a
+# blockquote, and a tool call is a list item.
+
+ROLE_LABELS = {"user": "You", "assistant": "Claude"}
+TOOL_SUMMARY_CHARS = 100
+# Input fields that identify what a tool call acted on, most specific first.
+_TOOL_INPUT_KEYS = ("command", "file_path", "path", "pattern", "query", "url",
+                    "prompt", "description")
+
+
+def _tool_summary(block: dict) -> str:
+    """One line for a tool call: the tool's name and the input that identifies
+    the call."""
+    name = block.get("name") or "tool"
+    inp = block.get("input")
+    arg = ""
+    if isinstance(inp, dict):
+        # ponytail: the identifying input is picked by common key names, then by
+        # the first string value; a per-tool table would pick it exactly.
+        values = [inp.get(k) for k in _TOOL_INPUT_KEYS] + list(inp.values())
+        arg = next((clean_line(v) for v in values if isinstance(v, str) and v.strip()), "")
+    if len(arg) > TOOL_SUMMARY_CHARS:
+        arg = arg[: TOOL_SUMMARY_CHARS - 1] + "…"
+    return f"{name}: {arg}" if arg else name
+
+
+def _block_events(content):
+    """(kind, text) for each printable block of one message, where kind is
+    'text', 'thinking' or 'tool'. A tool result yields no event."""
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    for b in content if isinstance(content, list) else []:
+        if not isinstance(b, dict):
+            continue
+        kind = b.get("type")
+        if kind in ("text", "thinking"):
+            body = b.get(kind)   # each of these blocks keeps its body under its type name
+            if isinstance(body, str) and body.strip():
+                yield kind, body.strip()
+        elif kind == "tool_use":
+            yield "tool", _tool_summary(b)
+        elif kind == "image":
+            yield "text", "[image]"
+
+
+def chat_events(path: Path):
+    """(role, kind, text, timestamp) for each printable block of a chat."""
+    for m in _chat_messages(read_chat(path)):
+        role = "user" if m.get("sender") == "human" else "assistant"
+        ts = chat_ts(m.get("created_at"))
+        # A message without content blocks carries its body in a bare `text`.
+        for kind, text in _block_events(m.get("content") or m.get("text")):
+            yield role, kind, text, ts
+
+
+def session_events(path: Path):
+    """(role, kind, text, timestamp) for each printable block of a Claude Code
+    session's main thread. Subagent records and meta records are left out."""
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            role = rec.get("type")
+            if role not in ROLE_LABELS or rec.get("isSidechain") or rec.get("isMeta"):
+                continue
+            ts = parse_ts(rec.get("timestamp"))
+            for kind, text in _block_events((rec.get("message") or {}).get("content")):
+                yield role, kind, text, ts
+
+
+def render_transcript(session: Session, pal: "Palette", thinking: bool):
+    """The lines of a session's or a chat's transcript. A heading opens each
+    turn; thinking blocks are printed only when `thinking`."""
+    assert session.path is not None
+    events = chat_events(session.path) if session.chat else session_events(session.path)
+    yield pal.label(f"# {clean_line(session.title or session.ai_title or session.uuid)}")
+    role = kind = None
+    for ev_role, ev_kind, text, ts in events:
+        if ev_kind == "thinking" and not thinking:
+            continue
+        if ev_role != role:
+            when = ts.astimezone().strftime("%Y-%m-%d %H:%M") if ts else ""
+            color = pal.open if ev_role == "user" else pal.head
+            yield ""
+            yield color(f"## {ROLE_LABELS[ev_role]}") + (pal.dim(f"  {when}") if when else "")
+            kind = None
+        if not (ev_kind == "tool" and kind == "tool"):   # consecutive tool calls form one list
+            yield ""
+        if ev_kind == "thinking":
+            for line in text.splitlines():
+                yield pal.dim(f"> {line}")
+        elif ev_kind == "tool":
+            yield pal.dim(f"- {text}")
+        else:
+            yield text
+        role, kind = ev_role, ev_kind
+
+
 # ── formatting ─────────────────────────────────────────────────────────────
 
 DIR_WIDTH = 20  # fixed width so the dir column lines up in the long view

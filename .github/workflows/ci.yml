@@ -26,6 +26,7 @@ jobs:
         run: |
           python bin/quarry --version
           python bin/quarry ls -h
+          python bin/quarry cat -h
           python bin/quarry rm -h
           python bin/quarry fzf -h
           python bin/quarry import -h

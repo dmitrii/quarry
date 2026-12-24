@@ -8,6 +8,7 @@ the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
 `claude --resume`.) One command, a few subcommands:
 
 - **`quarry ls`** — list sessions, or show one in detail.
+- **`quarry cat`** — print a session's or chat's transcript as text.
 - **`quarry rm`** — remove a session's on-disk artifacts (with confirmation).
 - **`quarry rename`** — set session titles from a template, in bulk or one at a time.
 - **`quarry fzf`** — interactively find a session (fuzzy over names/prompts/replies) and
@@ -22,7 +23,7 @@ the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
 ## Install
 
 Dependency-free: Python 3.8+ and, for `quarry fzf`, [`fzf`](https://github.com/junegunn/fzf)
-on your `PATH`. The tool runs straight from the checkout; `make install` just symlinks the
+0.59 or later on your `PATH`. The tool runs straight from the checkout; `make install` just symlinks the
 entry point onto your `PATH` (it resolves the symlink to find `src/`, so the repo can stay
 put).
 
@@ -124,6 +125,44 @@ Notes:
 - **Removed sessions.** The detail view works for a removed session too (resolvable by
   UUID/name even without `-a`): log-only fields show `-`, while directory, duration,
   tokens, cost, and model are recovered from `~/.claude.json`'s last-run record.
+
+## `quarry cat`
+
+```
+quarry cat [--color {auto,always,never}] query
+```
+
+Prints the transcript of a Claude Code session or an imported claude.ai chat, resolving
+`query` as the detail view does. Pipe it to a pager to read it. `--color auto` turns color
+off in a pipe, so `--color always` keeps it for `less -R`:
+
+```
+$ quarry cat --color always debug-flaky | less -R
+# 2026-01-12-debug-flaky-test
+
+## You  2026-01-12 11:03
+
+The integration test fails about one run in five. Find out why.
+
+## Claude  2026-01-12 11:03
+
+> The failure is intermittent, so I should look for shared state first.
+
+I'll start with the fixtures the test shares with its neighbours.
+
+- Grep: def db_session
+- Read: /Users/you/code/scratch/tests/conftest.py
+```
+
+- A heading opens each turn and carries the local time of its first message.
+- **Thinking** is printed as a blockquote, dimmed in color. The `thinking` toggle in
+  `[search]` switches it off.
+- **A tool call** is one line: the tool's name and the input that identifies the call. Tool
+  output is left out.
+- Subagent transcripts are left out.
+
+With color off, which is the default in a pipe, the output is Markdown. A Markdown renderer
+can take it from there, for example `quarry cat <id> | glow -`.
 
 ## `quarry rm`
 
@@ -230,9 +269,24 @@ provides the whole UI and the keybindings decide what happens to the session you
 | key | action |
 |-----|--------|
 | `enter` | **resume** it (`cd <dir> && claude --resume <uuid>`); a claude.ai chat opens in the browser |
+| `right` | **read** its transcript in the preview pane (transcript mode, below) |
 | `ctrl-x` | **delete** it (`quarry rm`), then refresh the list |
 | `ctrl-y` | copy its UUID to the clipboard |
 | `tab` | **cycle the search scope**: `names` → `prompts` → `replies` (looping) |
+
+**Transcript mode.** `right` turns the preview pane into a reader: the pane widens and
+shows `quarry cat <uuid>`, and the query line hides. The keys then act on the transcript:
+
+| key | action in transcript mode |
+|-----|--------|
+| `up` / `down` | scroll one line |
+| `pgup` / `pgdn` | scroll one page |
+| `enter` | open the transcript full-screen in `less`, where `/` searches; `q` returns to the pane |
+| `left` | return to the list and the detail view |
+
+Typing, `tab` and `ctrl-x` are switched off in transcript mode, so the list stays as it
+was. `left` and `right` are taken by this mode in the list as well; `ctrl-b` and `ctrl-f`
+still move the cursor in the query.
 
 The header shows the active scope in **CAPS** so the current search breadth is always
 visible. `enter` **refuses to resume a session that's currently open** in a live process
@@ -317,8 +371,8 @@ keeps its archived copy. To pick up new chats, request another export and import
 **In `ls` and `fzf`.** Chats are listed with Claude Code sessions and show `claude.ai`
 in the directory column. The detail view shows the rows that apply to a chat, with the
 chat's URL in place of the `Resume` command. The `prompts` and `replies` scopes search
-chat text, and the `thinking` toggle in `[search]` applies to chats. `quarry rm` and
-`quarry rename` act on Claude Code sessions only.
+chat text, and the `thinking` toggle in `[search]` applies to chats. `quarry cat` prints a
+chat's transcript. `quarry rm` and `quarry rename` act on Claude Code sessions only.
 
 ```
 $ quarry ls -l
@@ -363,8 +417,9 @@ every log just to list.
 - `bin/quarry-fzf` — thin shell launcher around `fzf` + `quarry ls`/`quarry rm`.
 - `src/claude_sessions.py` — shared core: discovery, matching, log analysis, artifact
   listing, config, title templating/generation, and formatting.
-- `src/cmd_ls.py`, `src/cmd_rm.py`, `src/cmd_rename.py`, `src/cmd_import.py` — the `ls`,
-  `rm`, `rename`, and `import` command implementations.
+- `src/cmd_ls.py`, `src/cmd_cat.py`, `src/cmd_rm.py`, `src/cmd_rename.py`,
+  `src/cmd_import.py` — the `ls`, `cat`, `rm`, `rename`, and `import` command
+  implementations.
 
 ## Data source
 

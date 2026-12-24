@@ -26,6 +26,7 @@ _BIN = os.path.dirname(os.path.realpath(__file__))
 _SRC = os.path.join(os.path.dirname(_BIN), "src")
 sys.path.insert(0, _SRC)
 
+import cmd_cat  # noqa: E402
 import cmd_import  # noqa: E402
 import cmd_ls  # noqa: E402
 import cmd_rename  # noqa: E402
@@ -52,7 +53,8 @@ usage: quarry <command> [options]
 
 commands:
   ls           list sessions (ls-style); pass a UUID/name for a detail view
-  rm           remove a session's on-disk artifacts
+  cat          print a session's or chat's transcript as text
+  rm          remove a session's on-disk artifacts
   rename       set session titles from a template (bulk or single)
   fzf          interactively pick a session and resume it (needs fzf)
   import       copy claude.ai chats from a data export into quarry's archive
@@ -68,10 +70,12 @@ FZF_KEYS = """\
 keys:
   enter   resume the selected session (cd to its dir, claude --resume);
           a claude.ai chat opens in the browser
+  right   read the transcript in the preview pane; there, up/down and
+          pgup/pgdn scroll it, enter opens it in less, left returns to the list
   ctrl-x  remove the selected session (quarry rm), then refresh
   ctrl-y  copy the selected session's UUID to the clipboard
   tab     widen the search scope: names -> prompts -> replies
-The preview pane shows the `quarry ls <uuid>` detail view."""
+The preview pane shows the `quarry ls <uuid>` detail view. Needs fzf 0.59 or later."""
 
 
 def run_fzf(argv: list[str]) -> int:
@@ -117,6 +121,8 @@ def main(argv: list[str]) -> int:
     cmd, rest = argv[0], argv[1:]
     if cmd == "ls":
         return cmd_ls.main(rest)
+    if cmd == "cat":
+        return cmd_cat.main(rest)
     if cmd == "rm":
         return cmd_rm.main(rest)
     if cmd == "rename":
@@ -168,6 +174,7 @@ complete -c quarry -f
 
 # Top-level commands.
 complete -c quarry -n __quarry_needs_command -a ls -d 'List sessions'
+complete -c quarry -n __quarry_needs_command -a cat -d 'Print a transcript'
 complete -c quarry -n __quarry_needs_command -a rm -d 'Remove a session'
 complete -c quarry -n __quarry_needs_command -a rename -d 'Title sessions'
 complete -c quarry -n __quarry_needs_command -a fzf -d 'Interactive picker'
@@ -188,6 +195,10 @@ complete -c quarry -n '__quarry_using_command ls' -l tsv -d 'machine-readable li
 complete -c quarry -n '__quarry_using_command ls' -l scope -x -a 'names prompts replies' -d 'search scope for --tsv'
 complete -c quarry -n '__quarry_using_command ls' -l color -x -a 'auto always never' -d 'when to colorize'
 complete -c quarry -n '__quarry_using_command ls' -a '(__quarry_sessions)' -d session
+
+# quarry cat
+complete -c quarry -n '__quarry_using_command cat' -l color -x -a 'auto always never' -d 'when to colorize'
+complete -c quarry -n '__quarry_using_command cat' -a '(__quarry_sessions)' -d session
 
 # quarry rm
 complete -c quarry -n '__quarry_using_command rm' -s f -l force -d 'no confirmation'
@@ -219,6 +230,7 @@ _quarry() {
   local -a cmds opts
   cmds=(
     'ls:List sessions'
+    'cat:Print a transcript'
     'rm:Remove a session'
     'rename:Title sessions'
     'fzf:Interactive picker'
@@ -241,6 +253,11 @@ _quarry() {
         '-r[reverse order]' '-t[sort by time]' '-S[sort by size]' \
         '--size=[size metric]' '--tsv[machine-readable listing]' \
         '--scope=[search scope]:scope:(names prompts replies)' \
+        '--color=[when to colorize]:when:(auto always never)' \
+        '*:session:_default'
+      ;;
+    cat)
+      _arguments \
         '--color=[when to colorize]:when:(auto always never)' \
         '*:session:_default'
       ;;
@@ -281,12 +298,15 @@ _quarry() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   sub="${COMP_WORDS[1]}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "ls rm rename fzf import completions --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "ls cat rm rename fzf import completions --help --version" -- "$cur") )
     return
   fi
   case "$sub" in
     ls)
       COMPREPLY=( $(compgen -W "-l -a -c -r -t -S --size --tsv --scope --color" -- "$cur") )
+      ;;
+    cat)
+      COMPREPLY=( $(compgen -W "--color" -- "$cur") )
       ;;
     rm)
       COMPREPLY=( $(compgen -W "-f --force -n --dry-run --color" -- "$cur") )

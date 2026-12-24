@@ -5,10 +5,13 @@
 # happens to the chosen session. fzf provides the entire UI.
 #   enter   pick it -> the wrapper resumes it (cd to its dir, claude --resume);
 #           a claude.ai chat opens in the browser
+#   right   read its transcript in the preview pane (transcript mode)
 #   ctrl-x  remove it (quarry rm), then refresh the list
 #   ctrl-y  copy its UUID to the clipboard
 #   tab     widen the search scope: names -> prompts -> replies
-# The preview pane is `quarry ls <uuid>` (the detail view).
+# The preview pane is `quarry ls <uuid>` (the detail view). In transcript mode it
+# is `quarry cat <uuid>`: up/down and pgup/pgdn scroll it, enter opens it in
+# less, and left returns to the list.
 #
 # fzf prints the selection and exits; THIS script (whose stdin is the terminal)
 # then execs claude. Doing the resume here rather than via fzf's `become` is what
@@ -31,22 +34,30 @@ SELF="$DIR/$(basename "$src")"
 Q="${QUARRY:-}"
 [ -n "$Q" ] || { Q="$DIR/quarry"; [ -x "$Q" ] || Q="quarry"; }
 
-# Build the fzf header for a given active scope; the active scope is CAPS so the
-# current search breadth is always visible.
-scope_header() {
+# Build the two-line fzf header. For a scope: the list keys, then the search
+# scopes with the active one in CAPS so the current search breadth is always
+# visible. For "pane": the keys of transcript mode.
+header() {
   local a b c
   case "$1" in
+    pane)
+      printf 'up/down pgup/pgdn scroll · enter open in less\nleft back to the list'
+      return ;;
     prompts) a=names;  b=PROMPTS; c=replies ;;
     replies) a=names;  b=prompts; c=REPLIES ;;
     *)       a=NAMES;  b=prompts; c=replies ;;
   esac
-  printf 'enter resume/open · ctrl-x delete · ctrl-y copy uuid · tab scope: %s→%s→%s' "$a" "$b" "$c"
+  printf 'enter resume/open · right read · ctrl-x delete · ctrl-y copy uuid\ntab scope: %s→%s→%s' "$a" "$b" "$c"
 }
 
 # Internal helpers invoked by fzf (start/reload). State = current scope, in $2.
 case "${1:-}" in
   --_produce)
     exec "$Q" ls --tsv --scope "$(cat "$2" 2>/dev/null || echo names)" ;;
+  --_header)  # print the header for transcript mode ("pane"), or for the scope
+              # saved in the state file
+    if [ "$2" = pane ]; then header pane; else header "$(cat "$2" 2>/dev/null || echo names)"; fi
+    exit 0 ;;
   --_tab)  # advance scope (looping), persist it, and emit an fzf action string
            # that reloads the list and rewrites the header for the new scope
     case "$(cat "$2" 2>/dev/null || echo names)" in
@@ -55,7 +66,7 @@ case "${1:-}" in
       *)       n=names ;;
     esac
     printf '%s' "$n" > "$2"
-    printf 'reload(%s --_produce %s)+change-header(%s)' "$SELF" "$2" "$(scope_header "$n")"
+    printf 'reload(%s --_produce %s)+transform-header(%s --_header %s)' "$SELF" "$2" "$SELF" "$2"
     exit 0 ;;
 esac
 
@@ -64,16 +75,39 @@ command -v fzf >/dev/null || { echo "quarry fzf: fzf is not installed (brew inst
 STATE="$(mktemp)"; printf 'names' > "$STATE"
 trap 'rm -f "$STATE"' EXIT
 
+# The preview pane has two modes. List mode shows the detail view, and the arrow
+# and paging keys move through the list. Transcript mode (right-arrow) shows the
+# transcript, and the same keys scroll it. fzf has no pane focus, so the query
+# input carries the mode: transcript mode hides it, which also stops typing from
+# refiltering the list, and each shared key asks $FZF_INPUT_STATE which of its
+# two actions applies. tab and ctrl-x act on the list, so transcript mode
+# unbinds them.
+DETAIL="$Q ls --color always {1}"
+TRANSCRIPT="$Q cat --color always {1}"
+# shellcheck disable=SC2016  # expanded by the shell fzf starts for each keypress
+IN_PANE='[ "$FZF_INPUT_STATE" = hidden ]'
+
 # fzf renders on /dev/tty and prints the accepted line to stdout, which we
 # capture. A non-zero exit (Esc / no match) just means "nothing picked".
+# --with-shell: the per-keypress tests above run in sh whatever the login shell,
+# and sh starts faster than an interactive-configured one.
 line="$(
   FZF_DEFAULT_COMMAND="$SELF --_produce $STATE" fzf \
+    --with-shell 'sh -c' \
     --exact \
     --delimiter '\t' --with-nth '2..' \
     --prompt 'session> ' \
-    --header "$(scope_header names)" \
-    --preview "$Q ls --color always {1}" \
+    --header "$(header names)" \
+    --preview "$DETAIL" \
     --preview-window 'right,55%,border-left,wrap' \
+    --bind 'start:unbind(left)' \
+    --bind "right:change-preview($TRANSCRIPT)+change-preview-window(right,75%,border-left,wrap)+hide-input+transform-header($SELF --_header pane)+unbind(right,tab,ctrl-x)+rebind(left)" \
+    --bind "left:change-preview($DETAIL)+change-preview-window(right,55%,border-left,wrap)+show-input+transform-header($SELF --_header $STATE)+rebind(right,tab,ctrl-x)+unbind(left)" \
+    --bind "up:transform:$IN_PANE && echo preview-up || echo up" \
+    --bind "down:transform:$IN_PANE && echo preview-down || echo down" \
+    --bind "page-up:transform:$IN_PANE && echo preview-page-up || echo page-up" \
+    --bind "page-down:transform:$IN_PANE && echo preview-page-down || echo page-down" \
+    --bind "enter:transform:$IN_PANE && echo 'execute($Q cat --color always \{1} | less -R -+F)' || echo accept" \
     --bind "tab:transform($SELF --_tab $STATE)" \
     --bind "ctrl-x:execute($Q rm {1})+reload($SELF --_produce $STATE)" \
     --bind 'ctrl-y:execute-silent(printf %s {1} | pbcopy)'
