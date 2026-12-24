@@ -3,8 +3,9 @@
 #
 # Thin launcher: feeds `quarry ls --tsv` into fzf; the keybindings decide what
 # happens to the chosen session. fzf provides the entire UI.
-#   enter   pick it -> the wrapper resumes it (cd to its dir, claude --resume);
-#           a claude.ai chat opens in the browser
+#   enter   pick it -> `quarry resume` continues it: a local session in its
+#           launch directory, an imported session as a fork, a claude.ai chat
+#           in the browser
 #   right   read its transcript in the preview pane (transcript mode)
 #   ctrl-x  remove it (quarry rm), then refresh the list
 #   ctrl-y  copy its UUID to the clipboard
@@ -15,9 +16,9 @@
 # move through the list in both modes.
 #
 # fzf prints the selection and exits; THIS script (whose stdin is the terminal)
-# then execs claude. Doing the resume here rather than via fzf's `become` is what
-# keeps the terminal attached — with `become`, the resumed session renders but
-# never receives keyboard input.
+# then execs `quarry resume`, which execs claude. Doing the resume here rather
+# than via fzf's `become` is what keeps the terminal attached — with `become`,
+# the resumed session renders but never receives keyboard input.
 set -euo pipefail
 
 # Resolve through symlinks to find the sibling quarry entry point.
@@ -125,28 +126,6 @@ line="$(
 )" || exit 0
 [ -n "$line" ] || exit 0
 
-uuid="${line%%$'\t'*}"
-dir="$(printf '%s' "$line" | cut -f3)"
-
-# A claude.ai chat has no local process to resume: its conversation continues in
-# the browser. `quarry ls --tsv` puts "claude.ai" in the directory column of a
-# chat, a value no launch directory takes because launch directories are absolute.
-if [ "$dir" = "claude.ai" ]; then
-  url="https://claude.ai/chat/$uuid"
-  opener="$(command -v open || command -v xdg-open)" || {
-    echo "No URL opener found (open, xdg-open). Chat URL: $url" >&2
-    exit 1
-  }
-  exec "$opener" "$url"
-fi
-
-# Guard: never resume a session that's currently open in a live process.
-if "$Q" ls --isopen "$uuid"; then
-  echo "Not resuming: session $uuid is open in a live claude process. Quit that tab first." >&2
-  exit 1
-fi
-if [ -z "$dir" ] || ! cd "$dir" 2>/dev/null; then
-  echo "Not resuming: launch directory unavailable: ${dir:-?}" >&2
-  exit 1
-fi
-exec claude --resume "$uuid"
+# `quarry resume` decides how the pick continues and reports why when it
+# cannot. The UUID is the first tab-separated column of the picked line.
+exec "$Q" resume "${line%%$'\t'*}"

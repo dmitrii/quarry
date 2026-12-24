@@ -27,9 +27,11 @@ _SRC = os.path.join(os.path.dirname(_BIN), "src")
 sys.path.insert(0, _SRC)
 
 import cmd_cat  # noqa: E402
+import cmd_export  # noqa: E402
 import cmd_import  # noqa: E402
 import cmd_ls  # noqa: E402
 import cmd_rename  # noqa: E402
+import cmd_resume  # noqa: E402
 import cmd_rm  # noqa: E402
 
 
@@ -57,7 +59,9 @@ commands:
   rm           remove a session's on-disk artifacts
   rename       set session titles from a template (bulk or single)
   fzf          interactively pick a session and resume it (needs fzf)
-  import       copy claude.ai chats from a data export into quarry's archive
+  resume       continue a session in Claude Code; an imported one as a fork
+  export       pack sessions into a .zip bundle for another machine
+  import       unpack a bundle, or a claude.ai data export, into quarry's archives
   completions  emit a shell completion script (fish | zsh | bash)
 
 Run 'quarry <command> -h' for command-specific options.
@@ -69,7 +73,8 @@ Run 'quarry <command> -h' for command-specific options.
 FZF_KEYS = """\
 keys:
   enter   resume the selected session (cd to its dir, claude --resume);
-          a claude.ai chat opens in the browser
+          an imported session resumes as a fork, a claude.ai chat opens
+          in the browser (this runs `quarry resume`)
   right   read the transcript in the preview pane; there, up/down and
           pgup/pgdn scroll it, enter opens it in $PAGER (less when unset),
           left returns to the list
@@ -132,6 +137,10 @@ def main(argv: list[str]) -> int:
         return cmd_rename.main(rest)
     if cmd == "fzf":
         return run_fzf(rest)
+    if cmd == "resume":
+        return cmd_resume.main(rest)
+    if cmd == "export":
+        return cmd_export.main(rest)
     if cmd == "import":
         return cmd_import.main(rest)
     if cmd == "completions":
@@ -181,6 +190,8 @@ complete -c quarry -n __quarry_needs_command -a cat -d 'Print a transcript'
 complete -c quarry -n __quarry_needs_command -a rm -d 'Remove a session'
 complete -c quarry -n __quarry_needs_command -a rename -d 'Title sessions'
 complete -c quarry -n __quarry_needs_command -a fzf -d 'Interactive picker'
+complete -c quarry -n __quarry_needs_command -a resume -d 'Continue a session'
+complete -c quarry -n __quarry_needs_command -a export -d 'Pack sessions into a bundle'
 complete -c quarry -n __quarry_needs_command -a import -d 'Import claude.ai chats'
 complete -c quarry -n __quarry_needs_command -a completions -d 'Emit shell completions'
 complete -c quarry -n __quarry_needs_command -l help -d 'Show usage'
@@ -217,7 +228,18 @@ complete -c quarry -n '__quarry_using_command rename' -l model -x -d 'summary mo
 complete -c quarry -n '__quarry_using_command rename' -l color -x -a 'auto always never' -d 'when to colorize'
 complete -c quarry -n '__quarry_using_command rename' -a '(__quarry_sessions)' -d session
 
-# quarry import (takes export files, so file completion is switched back on)
+# quarry resume
+complete -c quarry -n '__quarry_using_command resume' -l force -d 'resume despite another organization'
+complete -c quarry -n '__quarry_using_command resume' -a '(__quarry_sessions)' -d session
+
+# quarry export
+complete -c quarry -n '__quarry_using_command export' -s o -l output -r -F -d 'bundle to write'
+complete -c quarry -n '__quarry_using_command export' -s f -l force -d 'overwrite the bundle'
+complete -c quarry -n '__quarry_using_command export' -s n -l dry-run -d 'preview only'
+complete -c quarry -n '__quarry_using_command export' -l file-history -d 'also pack file-edit snapshots'
+complete -c quarry -n '__quarry_using_command export' -a '(__quarry_sessions)' -d session
+
+# quarry import (takes bundles and export files, so file completion is switched back on)
 complete -c quarry -n '__quarry_using_command import' -F
 
 # quarry completions
@@ -237,7 +259,9 @@ _quarry() {
     'rm:Remove a session'
     'rename:Title sessions'
     'fzf:Interactive picker'
-    'import:Import claude.ai chats'
+    'resume:Continue a session'
+    'export:Pack sessions into a bundle'
+    'import:Import a bundle or a claude.ai export'
     'completions:Emit shell completions'
   )
   opts=(
@@ -280,8 +304,21 @@ _quarry() {
         '--color=[when to colorize]:when:(auto always never)' \
         '*:session:_default'
       ;;
+    resume)
+      _arguments \
+        '--force[resume despite another organization]' \
+        '*:session:_default'
+      ;;
+    export)
+      _arguments \
+        '(-o --output)'{-o,--output}'[bundle to write]:file:_files' \
+        '(-f --force)'{-f,--force}'[overwrite the bundle]' \
+        '(-n --dry-run)'{-n,--dry-run}'[preview only]' \
+        '--file-history[also pack file-edit snapshots]' \
+        '*:session:_default'
+      ;;
     import)
-      _arguments '*:export:_files'
+      _arguments '*:source:_files'
       ;;
     completions)
       _values 'shell' fish zsh bash
@@ -301,7 +338,7 @@ _quarry() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   sub="${COMP_WORDS[1]}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "ls cat rm rename fzf import completions --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "ls cat rm rename fzf resume export import completions --help --version" -- "$cur") )
     return
   fi
   case "$sub" in
@@ -316,6 +353,12 @@ _quarry() {
       ;;
     rename)
       COMPREPLY=( $(compgen -W "-t --template --retitle -n --dry-run --model --color" -- "$cur") )
+      ;;
+    resume)
+      COMPREPLY=( $(compgen -W "--force" -- "$cur") )
+      ;;
+    export)
+      COMPREPLY=( $(compgen -W "-o --output -f --force -n --dry-run --file-history" -- "$cur") )
       ;;
     import)
       COMPREPLY=( $(compgen -f -- "$cur") )

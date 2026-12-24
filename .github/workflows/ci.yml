@@ -29,6 +29,8 @@ jobs:
           python bin/quarry cat -h
           python bin/quarry rm -h
           python bin/quarry fzf -h
+          python bin/quarry resume -h
+          python bin/quarry export -h
           python bin/quarry import -h
           for shell in fish zsh bash; do
             python bin/quarry completions "$shell" > /dev/null

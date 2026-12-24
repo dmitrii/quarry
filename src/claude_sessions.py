@@ -18,10 +18,14 @@ per-directory `lastSessionId` pointer plus that session's last-run metrics.
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +54,7 @@ class Session:
     parent: str | None = None      # for a sidechain, the session it was spawned from
     sidechains: list[Path] = field(default_factory=list)  # child sidechain logs
     chat: bool = False             # a claude.ai conversation from the chat archive
+    origin: str = ""               # host an imported session came from ('' = local)
 
     @property
     def display_name(self) -> str:
@@ -336,10 +341,15 @@ def discover(root: Path) -> list[Session]:
 CHAT_DIR_LABEL = "claude.ai"   # shown where a session shows its launch directory
 
 
-def chats_dir() -> Path:
+def data_dir() -> Path:
+    """quarry's own data directory, which holds its archives."""
     base = os.environ.get("XDG_DATA_HOME")
     root = Path(base) if base else Path.home() / ".local" / "share"
-    return root / "quarry" / "chats"
+    return root / "quarry"
+
+
+def chats_dir() -> Path:
+    return data_dir() / "chats"
 
 
 def chat_url(uuid: str) -> str:
@@ -470,6 +480,334 @@ def analyze_chat(session: Session) -> dict:
     return {"user_prompts": prompts, "assistant_msgs": replies,
             "model": model if isinstance(model, str) else None,
             "first_prompt": first_prompt, "last_prompt": last_prompt}
+
+
+# ── session bundles ──────────────────────────────────────────────────────────
+#
+# `quarry export` packs Claude Code sessions into a bundle: a zip that carries a
+# manifest and each session's files. `quarry import` unpacks a bundle into the
+# session archive, quarry's own data directory, where an imported session is
+# listed, searched and read beside local ones. `quarry resume` copies an
+# imported session under $CLAUDE_CONFIG_DIR and continues it as a fork.
+#
+#   bundle    quarry-manifest.json
+#             sessions/<uuid>/project/...        files of projects/<encoded-cwd>/
+#             sessions/<uuid>/file-history/...   files of file-history/<uuid>/
+#   archive   <sessions_dir>/<uuid>/manifest.json, project/..., file-history/...
+
+BUNDLE_MANIFEST = "quarry-manifest.json"
+BUNDLE_FORMAT = "quarry-sessions"
+BUNDLE_VERSION = 1
+_BUNDLE_TREES = ("project", "file-history")
+
+
+def sessions_dir() -> Path:
+    return data_dir() / "sessions"
+
+
+def _host_label(raw) -> str:
+    """A host name reduced to the characters a listing column can hold."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", raw)[:64] if isinstance(raw, str) else ""
+    return name or "unknown"
+
+
+def host_name() -> str:
+    """This machine's short host name, which labels the sessions it exports."""
+    return _host_label(socket.gethostname().split(".")[0])
+
+
+def _fingerprint(value) -> str | None:
+    """SHA-256 of an identifier. A bundle carries the fingerprint, so two
+    machines can be compared while the identifier stays on its own machine."""
+    if not (isinstance(value, str) and value):
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def account_facts(root: Path) -> dict:
+    """The two facts that decide whether a machine can continue a session made
+    elsewhere: the signed-in organization and the API endpoint, each as a
+    fingerprint (None when the machine has none)."""
+    account = load_claude_json(root).get("oauthAccount")
+    org = account.get("organizationUuid") if isinstance(account, dict) else None
+    # ponytail: the endpoint is read from the environment alone; read the `env`
+    # block of settings.json too when a base URL is configured there.
+    return {"organization": _fingerprint(org),
+            "endpoint": _fingerprint(os.environ.get("ANTHROPIC_BASE_URL"))}
+
+
+def _git(cwd: str, *args: str) -> str | None:
+    """Output of one git command run in `cwd` (None when the command fails)."""
+    try:
+        out = subprocess.run(["git", "-C", cwd, *args], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def git_facts(cwd: str | None) -> dict:
+    """The checkout in a launch directory as it stands at export: the origin
+    URL with any credentials removed, and the HEAD commit."""
+    if not cwd or not os.path.isdir(cwd):
+        return {}
+    remote = re.sub(r"//[^/@]*@", "//", _git(cwd, "remote", "get-url", "origin") or "")
+    facts = {"remote": remote, "commit": _git(cwd, "rev-parse", "HEAD") or ""}
+    return {k: v for k, v in facts.items() if v}
+
+
+def session_files(root: Path, session: Session,
+                  file_history: bool = False) -> list[tuple[str, Path]]:
+    """Each file a bundle holds for a session, as (path under the session's
+    bundle directory, file on disk): the log, its subagent logs, its sidecar
+    directory and, when `file_history`, its file-edit snapshots."""
+    assert session.path is not None
+    files = [(f"project/{p.name}", p) for p in (session.path, *session.sidechains)]
+    trees = [(f"project/{session.uuid}", session.path.parent / session.uuid)]
+    if file_history:
+        trees.append(("file-history", root / "file-history" / session.uuid))
+    for prefix, tree in trees:
+        files += [(f"{prefix}/{f.relative_to(tree).as_posix()}", f)
+                  for f in sorted(tree.rglob("*")) if f.is_file() and not f.is_symlink()]
+    return files
+
+
+def _open_private(path: Path):
+    """Open a new binary file for writing that only its owner can read, the
+    way Claude Code keeps a session log."""
+    if path.exists():
+        path.unlink()   # an existing file would keep its own permissions
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+
+
+def _copy_hashed(src, dst) -> str:
+    """Copy one open binary file to another in chunks; return its SHA-256."""
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: src.read(1 << 20), b""):
+        digest.update(chunk)
+        dst.write(chunk)
+    return digest.hexdigest()
+
+
+def export_bundle(root: Path, sessions: list[Session], dest: Path,
+                  file_history: bool = False) -> None:
+    """Write `sessions` to the bundle `dest`."""
+    manifest = {"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION,
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+                "host": host_name(), **account_facts(root), "sessions": []}
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        with _open_private(tmp) as raw, zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as z:
+            for s in sessions:
+                assert s.path is not None
+                entry = {"uuid": s.uuid, "title": s.title or s.ai_title, "cwd": s.cwd,
+                         "project_dir": s.path.parent.name, "git": git_facts(s.cwd),
+                         "files": []}
+                for rel, src in session_files(root, s, file_history):
+                    with src.open("rb") as fh, z.open(f"sessions/{s.uuid}/{rel}", "w",
+                                                      force_zip64=True) as out:
+                        entry["files"].append({"path": rel, "sha256": _copy_hashed(fh, out)})
+                manifest["sessions"].append(entry)
+            z.writestr(BUNDLE_MANIFEST, json.dumps(manifest, indent=1))
+        tmp.replace(dest)   # a failed export leaves no partial bundle under `dest`
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def read_bundle_manifest(z: zipfile.ZipFile) -> dict:
+    """A bundle's manifest. Raises ValueError for a zip that holds no bundle
+    this quarry reads."""
+    try:
+        m = json.loads(z.read(BUNDLE_MANIFEST))
+    except (KeyError, ValueError):
+        m = None
+    if not (isinstance(m, dict) and m.get("format") == BUNDLE_FORMAT
+            and isinstance(m.get("sessions"), list)):
+        raise ValueError("no quarry session bundle manifest found")
+    if m.get("version") != BUNDLE_VERSION:
+        raise ValueError(f"the bundle has format version {m.get('version')!r}; "
+                         f"this quarry reads version {BUNDLE_VERSION}")
+    return m
+
+
+def read_import_manifest(uuid: str) -> dict:
+    """What the session archive records about one imported session ({} when
+    the archive has no such session)."""
+    try:
+        m = json.loads((sessions_dir() / uuid / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
+def _safe_name(name) -> bool:
+    """True for a string that names one path component and stays inside its
+    parent directory."""
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and not any(c in name for c in "/\\\0"))
+
+
+def _printable(value, limit: int = 200) -> str:
+    """A manifest string reduced to printable ASCII, for display in a terminal."""
+    return re.sub(r"[^\x20-\x7e]", "", value)[:limit] if isinstance(value, str) else ""
+
+
+def store_bundle_session(z: zipfile.ZipFile, manifest: dict, entry) -> str:
+    """Unpack one session of a bundle into the session archive and report the
+    outcome: 'added', 'updated', 'unchanged' (the archived copy comes from an
+    export at least as recent), or 'skipped' (the entry describes no session).
+    Raises ValueError when the bundle's content disagrees with its manifest."""
+    uuid = entry.get("uuid") if isinstance(entry, dict) else None
+    # The uuid becomes a directory name, so only a bare UUID is accepted.
+    if not (isinstance(uuid, str) and _UUID_RE.fullmatch(uuid)):
+        return "skipped"
+    files = entry.get("files")
+    files = files if isinstance(files, list) else []
+    listed = [f.get("path") for f in files if isinstance(f, dict)]
+    if f"project/{uuid}.jsonl" not in listed or not _safe_name(entry.get("project_dir")):
+        return "skipped"
+    stamp = str(manifest.get("exported_at") or "")
+    old = read_import_manifest(uuid)
+    if old and not stamp > str(old.get("exported_at") or ""):
+        return "unchanged"
+    archive = sessions_dir()
+    archive.mkdir(mode=0o700, parents=True, exist_ok=True)   # owner-only, like projects/
+    tmp = archive / f"{uuid}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        for f in files:
+            rel = f.get("path") if isinstance(f, dict) else None
+            parts = rel.split("/") if isinstance(rel, str) else []
+            # A member is written only inside the session's own archive directory.
+            # Under project/ it is a log or a file of the session's sidecar
+            # directory, the two places `quarry resume` copies into a project
+            # directory that Claude Code also reads memory from.
+            if (len(parts) < 2 or parts[0] not in _BUNDLE_TREES
+                    or not all(_safe_name(part) for part in parts)
+                    or (parts[0] == "project" and parts[1] != uuid
+                        and not (len(parts) == 2 and parts[1].endswith(".jsonl")))):
+                raise ValueError(f"{uuid}: the manifest lists an unexpected path: {rel!r}")
+            target = tmp.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with z.open(f"sessions/{uuid}/{rel}") as src, _open_private(target) as out:
+                    digest = _copy_hashed(src, out)
+            except KeyError:
+                raise ValueError(f"{uuid}: {rel} is missing from the bundle") from None
+            if digest != f.get("sha256"):
+                raise ValueError(f"{uuid}: {rel} does not match its checksum")
+        git = entry.get("git") if isinstance(entry.get("git"), dict) else {}
+        commit = git.get("commit")
+        record = {
+            "uuid": uuid, "project_dir": entry["project_dir"], "exported_at": stamp,
+            "host": _host_label(manifest.get("host")),
+            "organization": manifest.get("organization"),
+            "endpoint": manifest.get("endpoint"),
+            # The commit is later passed to git, so only a hash is kept.
+            "git": {"remote": _printable(git.get("remote")),
+                    "commit": commit if isinstance(commit, str)
+                    and re.fullmatch(r"[0-9a-f]{7,64}", commit) else ""},
+        }
+        (tmp / "manifest.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    shutil.rmtree(archive / uuid, ignore_errors=True)
+    tmp.replace(archive / uuid)
+    return "updated" if old else "added"
+
+
+def discover_imported(local: list[Session]) -> list[Session]:
+    """The sessions of the session archive, each marked with the host it came
+    from. A session that also has a local log is listed once, through `local`:
+    when it came from another host its local copy gets the mark, so that it
+    resumes as a fork like every imported session."""
+    archive = sessions_dir()
+    if not archive.is_dir():
+        return []
+    by_uuid = {s.uuid: s for s in local}
+    cache = load_cache()
+    dirty = False
+    imported = []
+    for mf in archive.glob("*/manifest.json"):
+        uuid = mf.parent.name
+        if not _UUID_RE.fullmatch(uuid):
+            continue
+        origin = str(read_import_manifest(uuid).get("host") or "unknown")
+        s = by_uuid.get(uuid)
+        if s is None:
+            log = mf.parent / "project" / f"{uuid}.jsonl"
+            try:
+                s, rewritten = _cached_session(cache, log, load_session)
+            except OSError:
+                continue
+            dirty = dirty or rewritten
+            if s is None:
+                continue
+            # Every other log beside an archived session's is one of its subagents'.
+            s.sidechains = sorted(p for p in log.parent.glob("*.jsonl") if p != log)
+            imported.append(s)
+        elif origin == host_name():
+            continue
+        s.origin = origin
+    if dirty:
+        save_cache(cache)
+    return imported
+
+
+def discover_all(root: Path) -> list[Session]:
+    """Everything `quarry ls` lists: local sessions, imported sessions and
+    claude.ai chats."""
+    local = discover(root)
+    return local + discover_imported(local) + discover_chats()
+
+
+def resume_verdict(root: Path, session: Session) -> tuple[bool, str]:
+    """Whether this machine can continue an imported session, with the reason
+    when it cannot. Claude Code refuses a conversation that another
+    organization produced, so the session's organization and API endpoint must
+    equal this machine's."""
+    theirs, mine = read_import_manifest(session.uuid), account_facts(root)
+    if not (theirs.get("organization") and mine["organization"]):
+        return False, "the organization of the session or of this machine is unknown"
+    if theirs["organization"] != mine["organization"]:
+        return False, "the session comes from another organization"
+    if theirs.get("endpoint") != mine["endpoint"]:
+        return False, "the session was made through another API endpoint"
+    return True, ""
+
+
+def resume_notes(session: Session) -> list[str]:
+    """What a resume of an imported session meets on this machine that differs
+    from the machine it ran on."""
+    git = read_import_manifest(session.uuid).get("git")
+    git = git if isinstance(git, dict) else {}
+    cwd = session.cwd or "?"
+    if not os.path.isdir(cwd):
+        where = f" (a checkout of {git['remote']})" if git.get("remote") else ""
+        return [f"launch directory {cwd}{where} is absent here; "
+                f"a fork starts in the current directory"]
+    commit = git.get("commit")
+    if commit and _git(cwd, "cat-file", "-e", commit + "^{commit}") is None:
+        return [f"commit {commit[:8]} of the exporting checkout is absent from {cwd}"]
+    return []
+
+
+def stage_import(root: Path, session: Session) -> None:
+    """Copy an imported session's files under `root`, where `claude --resume`
+    finds them. A file that already exists there is left as it is."""
+    src = sessions_dir() / session.uuid
+    project_dir = read_import_manifest(session.uuid).get("project_dir")
+    if not _safe_name(project_dir):
+        raise ValueError(f"{session.uuid}: the session archive names no project directory")
+    for tree, dest in ((src / "project", root / "projects" / project_dir),
+                       (src / "file-history", root / "file-history" / session.uuid)):
+        for f in sorted(tree.rglob("*")):
+            target = dest / f.relative_to(tree)
+            if f.is_file() and not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, target)
 
 
 _LAST_META_KEYS = ("lastDuration", "lastCost", "lastTotalInputTokens",
@@ -1265,11 +1603,15 @@ def clean_line(s: str) -> str:
     return " ".join(str(s).split())
 
 
-def dirname(cwd: str | None) -> str:
+def dirname(cwd: str | None, origin: str = "") -> str:
+    """The launch directory's last component, fitted to the directory column.
+    An imported session's is followed by the host it came from."""
     if not cwd:
         name = "?"
     else:
         name = os.path.basename(os.path.normpath(cwd)) or cwd
+    if origin:
+        name = f"{name}@{origin}"
     if len(name) > DIR_WIDTH:
         name = name[: DIR_WIDTH - 1] + "…"  # ellipsis
     return name.ljust(DIR_WIDTH)

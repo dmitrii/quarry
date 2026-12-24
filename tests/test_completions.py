@@ -59,7 +59,7 @@ class CompletionsTest(unittest.TestCase):
 
     def test_bash_still_offers_subcommands_for_a_bare_word(self):
         """Adding flags must not displace the subcommands."""
-        self.assertEqual(sorted(complete_bash("r")), ["rename", "rm"])
+        self.assertEqual(sorted(complete_bash("r")), ["rename", "resume", "rm"])
 
     def test_each_shell_script_mentions_the_flags(self):
         for shell, spellings in SPELLINGS.items():

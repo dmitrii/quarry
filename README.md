@@ -4,7 +4,7 @@ Dig through your [Claude Code](https://claude.com/claude-code) session history f
 terminal, following `ls`/`rm` conventions. `quarry` inspects Claude's on-disk state under
 `$CLAUDE_CONFIG_DIR` (default `~/.claude`) and `~/.claude.json` — listing, inspecting, and
 removing sessions only ever read files, never launching Claude or any agent. (Resuming is
-the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
+the one exception: `quarry resume`, which `quarry fzf` runs on enter, hands off to
 `claude --resume`.) One command, a few subcommands:
 
 - **`quarry ls`** — list sessions, or show one in detail.
@@ -13,8 +13,11 @@ the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
 - **`quarry rename`** — set session titles from a template, in bulk or one at a time.
 - **`quarry fzf`** — interactively find a session (fuzzy over names/prompts/replies) and
   resume it. Requires [`fzf`](https://github.com/junegunn/fzf).
-- **`quarry import`** — copy your claude.ai chats from an account data export into
-  quarry's own archive, so `ls` and `fzf` list them beside Claude Code sessions.
+- **`quarry resume`** — continue a session in Claude Code. An imported session continues
+  as a fork.
+- **`quarry export`** — pack sessions into one `.zip` bundle for another machine.
+- **`quarry import`** — unpack a bundle, or your claude.ai chats from an account data
+  export, into quarry's own archives, so `ls` and `fzf` list them beside local sessions.
 - **`quarry completions`** — emit a shell completion script (fish/zsh/bash).
 
 > Independent project, not affiliated with or endorsed by Anthropic. Claude and Claude
@@ -268,7 +271,7 @@ provides the whole UI and the keybindings decide what happens to the session you
 
 | key | action |
 |-----|--------|
-| `enter` | **resume** it (`cd <dir> && claude --resume <uuid>`); a claude.ai chat opens in the browser |
+| `enter` | **resume** it through `quarry resume`: a local session in its launch directory, an imported session as a fork, a claude.ai chat in the browser |
 | `right` | **read** its transcript in the preview pane (transcript mode, below) |
 | `ctrl-x` | **delete** it (`quarry rm`), then refresh the list |
 | `ctrl-y` | copy its UUID to the clipboard |
@@ -340,14 +343,106 @@ with `become` the resumed session renders but never receives keyboard input, bec
 doesn't inherit the terminal on stdin. Removed sessions aren't listed (they can't be
 resumed).
 
+## `quarry resume`
+
+```
+quarry resume [--force] query
+```
+
+Continues one session in Claude Code. `quarry fzf` runs this command on `enter`.
+
+- **A local session** resumes in its launch directory: `cd <dir> && claude --resume <uuid>`.
+  quarry refuses while the session is open in a live process.
+- **An imported session** resumes as a fork. quarry copies its files from the session
+  archive into `$CLAUDE_CONFIG_DIR` and runs `claude --resume <uuid> --fork-session`, so
+  Claude Code continues it under a new session ID. The session on the exporting machine
+  keeps its ID and stays resumable there. The fork starts in the launch directory, or in
+  the current directory when the launch directory is absent on this machine.
+- **A claude.ai chat** opens in the browser.
+
+**When an imported session can resume.** Claude Code refuses a conversation that another
+organization produced. `quarry export` therefore records a SHA-256 fingerprint of the
+exporting machine's signed-in organization and of its `ANTHROPIC_BASE_URL`, and
+`quarry resume` compares both with this machine's. On a difference the session is view
+only: `quarry ls <uuid>` names the reason and `quarry cat` prints the transcript.
+`--force` skips the comparison and lets Claude Code decide.
+
+## `quarry export`
+
+```
+quarry export [-o FILE] [-f] [-n] [--file-history] session...
+```
+
+Packs Claude Code sessions into one `.zip` bundle that `quarry import` reads on another
+machine. Each `session` is a UUID, a UUID prefix or a name, resolved as `quarry ls` does,
+or a quoted shell glob over UUIDs and names:
+
+```
+$ quarry export 2026-01-12-debug-flaky-test
+Exporting 1 session to 2026-01-12-debug-flaky-test.zip:
+    212K  9f3c1a2e     3 files  2026-01-12-debug-flaky-test
+wrote 2026-01-12-debug-flaky-test.zip (61.4 KiB (62,871 B))
+
+$ quarry export '2026-01-*' -o january.zip
+```
+
+- **`-o FILE`** names the bundle. Without it, one session gives `<session name>.zip` and
+  several give `quarry-sessions-<date>.zip`, both in the current directory.
+- **`-f`** overwrites an existing bundle. **`-n`** lists what would be exported and writes
+  no bundle.
+- **What a bundle holds.** For each session: its log, its subagent logs, and its sidecar
+  directory with stored tool output. `--file-history` adds the file-edit snapshots, which
+  are copies of the files the session edited. The manifest `quarry-manifest.json` adds the
+  host name, the launch directory, the `origin` URL without credentials, the `HEAD` commit
+  at export, the two fingerprints, and a SHA-256 of each file.
+- **Review a bundle before it leaves the machine.** A log holds everything the session
+  printed, read and ran. The bundle file is readable by its owner only.
+
 ## `quarry import`
 
 ```
-quarry import <export>...
+quarry import <source>...
 ```
 
-Copies claude.ai chat conversations into quarry's chat archive. The source is the
-account data export, which is the route Anthropic documents for an individual account:
+Copies sessions and chats into quarry's own archives. Each `source` goes to the importer
+that recognizes its content:
+
+| source | importer | archive |
+|--------|----------|---------|
+| a `.zip` holding `quarry-manifest.json` | session bundle | `~/.local/share/quarry/sessions/` |
+| a claude.ai export `.zip`, an unpacked export folder, or a `conversations.json` | claude.ai data export | `~/.local/share/quarry/chats/` |
+
+Both archives sit under `$XDG_DATA_HOME` when that is set, are owner-only, and belong to
+quarry. Import does not write under `$CLAUDE_CONFIG_DIR`. An item is written when it is new
+or more recent than the archived copy, and an archived item stays when a later source
+omits it. `src/cmd_import.py` keeps one entry per importer in `IMPORTERS`.
+
+### Session bundles
+
+```
+$ quarry import january.zip
+/Users/you/.local/share/quarry/sessions: 14 added, 0 updated, 0 unchanged
+```
+
+An imported session is listed, searched and read like a local one. Its directory column
+shows the launch directory, then the exporting host:
+
+```
+$ quarry ls -l
+    212K  Jan 12 11:40  scratch@workmac       2026-01-12-debug-flaky-test
+```
+
+The detail view's `Resume` row says whether this machine can resume the session (see
+[`quarry resume`](#quarry-resume)). A bundle that carries a later export of a session
+replaces the archived copy. Import checks each file against the manifest's SHA-256 and
+refuses a bundle that names a path outside the session's own archive directory. A resumed
+log becomes Claude's context, so import bundles that you exported yourself. `quarry rm`
+and `quarry rename` act on local sessions only.
+
+### claude.ai chats
+
+The source is the account data export, which is the route Anthropic documents for an
+individual account:
 
 1. On claude.ai (web or desktop app), open **Settings > Privacy** and click
    **Export data**.
@@ -385,8 +480,9 @@ $ quarry ls -l
 the archive file and is outside the search scopes. The export leaves out uploaded files
 and artifact bodies, so keep the export `.zip` if you want its other contents.
 
-**Backing up.** Your history lives in two directories: `$CLAUDE_CONFIG_DIR/projects`
-for Claude Code transcripts and the chat archive for claude.ai chats.
+**Backing up.** Your history lives in three directories: `$CLAUDE_CONFIG_DIR/projects`
+for Claude Code transcripts, the chat archive for claude.ai chats, and the session
+archive for imported sessions.
 
 ## Completions
 
@@ -415,12 +511,12 @@ every log just to list.
 
 - `bin/quarry` — the entry point: a dispatcher that routes each subcommand to its own
   argument parser. Puts `src/` on `sys.path`.
-- `bin/quarry-fzf` — thin shell launcher around `fzf` + `quarry ls`/`quarry rm`.
+- `bin/quarry-fzf` — thin shell launcher around `fzf` + `quarry ls`/`quarry rm`/`quarry resume`.
 - `src/claude_sessions.py` — shared core: discovery, matching, log analysis, artifact
   listing, config, title templating/generation, and formatting.
 - `src/cmd_ls.py`, `src/cmd_cat.py`, `src/cmd_rm.py`, `src/cmd_rename.py`,
-  `src/cmd_import.py` — the `ls`, `cat`, `rm`, `rename`, and `import` command
-  implementations.
+  `src/cmd_resume.py`, `src/cmd_export.py`, `src/cmd_import.py` — the `ls`, `cat`, `rm`,
+  `rename`, `resume`, `export`, and `import` command implementations.
 
 ## Data source
 
@@ -432,7 +528,10 @@ when files are missing or unparseable.
 
 claude.ai chats come from the chat archive that `quarry import` fills,
 `$XDG_DATA_HOME/quarry/chats` (default `~/.local/share/quarry/chats`). quarry does not
-contact claude.ai.
+contact claude.ai. Imported sessions come from the session archive beside it,
+`$XDG_DATA_HOME/quarry/sessions`. `quarry resume` copies an imported session into
+`$CLAUDE_CONFIG_DIR/projects` when it resumes it, which is the one write quarry makes there
+besides `quarry rm` and `quarry rename`.
 
 ## License
 

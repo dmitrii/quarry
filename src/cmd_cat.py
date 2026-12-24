@@ -2,10 +2,10 @@
 """quarry cat — print a session's or a chat's transcript as text.
 
 Prints what you typed and what Claude replied, turn by turn, for a Claude Code
-session or an imported claude.ai chat. A tool call is one summary line and its
-output is left out. Thinking is printed when the `thinking` toggle in the
-[search] config is on. With color off the output is Markdown, so it can be
-piped to a pager or to a Markdown renderer.
+session, local or imported, or an imported claude.ai chat. A tool call is one
+summary line and its output is left out. Thinking is printed when the
+`thinking` toggle in the [search] config is on. With color off the output is
+Markdown, so it can be piped to a pager or to a Markdown renderer.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
-    sessions = cs.discover(cs.config_dir()) + cs.discover_chats()
+    sessions = cs.discover_all(cs.config_dir())
     match, candidates = cs.find_session(sessions, args.query)
     if match is None:
         if candidates:

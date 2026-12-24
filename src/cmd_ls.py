@@ -67,7 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
 def emit_tsv(listing, time_key, scope, cfg):
     for s in listing:
         label = cs.clean_line(s.title or s.ai_title or s.uuid)
-        dirp = (s.cwd or "").replace("\t", " ").replace("\n", " ")
+        # An imported session shows the host it came from after its directory.
+        dirp = (s.cwd or "") + (f"@{s.origin}" if s.origin else "")
+        dirp = dirp.replace("\t", " ").replace("\n", " ")
         dt = time_key(s)
         date = dt.astimezone().strftime("%Y-%m-%d %H:%M") if dt else ""
         parts = [s.ai_title or ""]
@@ -132,7 +134,8 @@ def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> N
 
     stats = cs.analyze(s)
     print(pal.head(s.title or s.ai_title or s.uuid)
-          + (pal.dim("  (scripted)") if s.is_scripted else ""))
+          + (pal.dim("  (scripted)") if s.is_scripted else "")
+          + (pal.dim(f"  (imported from {s.origin})") if s.origin else ""))
     _row(pal, "Session ID", s.uuid)
     # Name and AI title are always shown, side by side, so it's clear which is
     # user-set and which Claude generated — and that an unset name can be set.
@@ -149,12 +152,21 @@ def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> N
     else:
         _row(pal, "Process", pal.dim("NOT OPEN"))
 
-    # `claude --resume` is scoped to the current directory's project, so prefix
-    # a `cd` unless we're already in the session's launch directory.
-    cmd = f"claude --resume {s.uuid}"
-    if s.cwd and os.path.normpath(s.cwd) != os.path.normpath(os.getcwd()):
-        cmd = f"cd {shlex.quote(s.cwd)} && {cmd}"
-    _row(pal, "Resume", pal.dim(cmd))
+    if s.origin:
+        # An imported session resumes as a fork, and only where the organization
+        # and the API endpoint are the ones it was made with.
+        ok, why = cs.resume_verdict(cs.config_dir(), s)
+        _row(pal, "Resume", pal.dim(f"quarry resume {s.uuid}  (continues as a fork)")
+             if ok else f"view only: {why}")
+        for note in cs.resume_notes(s) if ok else []:
+            _row(pal, "", pal.dim(note))
+    else:
+        # `claude --resume` is scoped to the current directory's project, so prefix
+        # a `cd` unless we're already in the session's launch directory.
+        cmd = f"claude --resume {s.uuid}"
+        if s.cwd and os.path.normpath(s.cwd) != os.path.normpath(os.getcwd()):
+            cmd = f"cd {shlex.quote(s.cwd)} && {cmd}"
+        _row(pal, "Resume", pal.dim(cmd))
 
     _row(pal, "User prompts", str(stats["user_prompts"]))
     _row(pal, "Agent replies", str(stats["assistant_msgs"]))
@@ -229,7 +241,7 @@ def main(argv: list[str]) -> int:
     if args.isopen:
         return 0 if args.isopen in cs.live_sessions(root) else 1
 
-    sessions = cs.discover(root) + cs.discover_chats()
+    sessions = cs.discover_all(root)
     deleted = cs.deleted_sessions(root)
 
     now = datetime.now(timezone.utc)
@@ -293,7 +305,7 @@ def main(argv: list[str]) -> int:
                 pal.dim(size_fmt(size_of(s)).rjust(cs.SIZE_COL_W))
             ts = pal.dim(cs.format_time(time_key(s), now))
             tail = pal.dim(f"  ↳{len(s.sidechains)}") if s.sidechains else ""
-            print(f"{mark} {size}  {ts}  {pal.dir(cs.dirname(s.cwd))}  {name}{tail}")
+            print(f"{mark} {size}  {ts}  {pal.dir(cs.dirname(s.cwd, s.origin))}  {name}{tail}")
         else:
             print(name)
     return 0
