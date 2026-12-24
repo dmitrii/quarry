@@ -55,6 +55,7 @@ class Session:
     sidechains: list[Path] = field(default_factory=list)  # child sidechain logs
     chat: bool = False             # a claude.ai conversation from the chat archive
     origin: str = ""               # host an imported session came from ('' = local)
+    parent_session: str = ""       # for a fork, the UUID of the session it continues
 
     @property
     def display_name(self) -> str:
@@ -494,6 +495,7 @@ def analyze_chat(session: Session) -> dict:
 #             sessions/<uuid>/project/...        files of projects/<encoded-cwd>/
 #             sessions/<uuid>/file-history/...   files of file-history/<uuid>/
 #   archive   <sessions_dir>/<uuid>/manifest.json, project/..., file-history/...
+#   forks     <data_dir>/forks.json              fork UUID -> its parent_session
 
 BUNDLE_MANIFEST = "quarry-manifest.json"
 BUNDLE_FORMAT = "quarry-sessions"
@@ -503,6 +505,35 @@ _BUNDLE_TREES = ("project", "file-history")
 
 def sessions_dir() -> Path:
     return data_dir() / "sessions"
+
+
+def forks_file() -> Path:
+    return data_dir() / "forks.json"
+
+
+def load_forks() -> dict[str, str]:
+    """Fork UUID -> the UUID of the session it continues, for each fork that
+    `quarry resume` started on this machine."""
+    try:
+        data = json.loads(forks_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {fork: v["parent_session"] for fork, v in data.items()
+            if isinstance(v, dict) and isinstance(v.get("parent_session"), str)}
+
+
+def record_fork(fork: str, parent: str) -> None:
+    """Record that the session `fork` continues the session `parent`. Claude
+    Code keeps no such reference in a fork's log."""
+    forks = dict(load_forks(), **{fork: parent})
+    f = forks_file()
+    f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps({k: {"parent_session": v} for k, v in forks.items()}, indent=1),
+                   encoding="utf-8")
+    tmp.replace(f)   # atomic swap so a reader never sees a partial record
 
 
 def _host_label(raw) -> str:
@@ -602,7 +633,7 @@ def export_bundle(root: Path, sessions: list[Session], dest: Path,
                 assert s.path is not None
                 entry = {"uuid": s.uuid, "title": s.title or s.ai_title, "cwd": s.cwd,
                          "project_dir": s.path.parent.name, "git": git_facts(s.cwd),
-                         "files": []}
+                         "parent_session": s.parent_session, "files": []}
                 for rel, src in session_files(root, s, file_history):
                     with src.open("rb") as fh, z.open(f"sessions/{s.uuid}/{rel}", "w",
                                                       force_zip64=True) as out:
@@ -648,9 +679,10 @@ def _safe_name(name) -> bool:
             and not any(c in name for c in "/\\\0"))
 
 
-def _printable(value, limit: int = 200) -> str:
-    """A manifest string reduced to printable ASCII, for display in a terminal."""
-    return re.sub(r"[^\x20-\x7e]", "", value)[:limit] if isinstance(value, str) else ""
+def printable(value, limit: int = 200) -> str:
+    """A string from a bundle or an export reduced to its printable characters,
+    for display in a terminal."""
+    return "".join(c for c in value if c.isprintable())[:limit] if isinstance(value, str) else ""
 
 
 def store_bundle_session(z: zipfile.ZipFile, manifest: dict, entry) -> str:
@@ -699,13 +731,16 @@ def store_bundle_session(z: zipfile.ZipFile, manifest: dict, entry) -> str:
                 raise ValueError(f"{uuid}: {rel} does not match its checksum")
         git = entry.get("git") if isinstance(entry.get("git"), dict) else {}
         commit = git.get("commit")
+        parent = entry.get("parent_session")
         record = {
             "uuid": uuid, "project_dir": entry["project_dir"], "exported_at": stamp,
             "host": _host_label(manifest.get("host")),
+            "parent_session": parent if isinstance(parent, str)
+            and _UUID_RE.fullmatch(parent) else "",
             "organization": manifest.get("organization"),
             "endpoint": manifest.get("endpoint"),
             # The commit is later passed to git, so only a hash is kept.
-            "git": {"remote": _printable(git.get("remote")),
+            "git": {"remote": printable(git.get("remote")),
                     "commit": commit if isinstance(commit, str)
                     and re.fullmatch(r"[0-9a-f]{7,64}", commit) else ""},
         }
@@ -718,15 +753,14 @@ def store_bundle_session(z: zipfile.ZipFile, manifest: dict, entry) -> str:
     return "updated" if old else "added"
 
 
-def discover_imported(local: list[Session]) -> list[Session]:
-    """The sessions of the session archive, each marked with the host it came
-    from. A session that also has a local log is listed once, through `local`:
-    when it came from another host its local copy gets the mark, so that it
-    resumes as a fork like every imported session."""
+def discover_imported(local: set[str]) -> list[Session]:
+    """The sessions of the session archive, each read from its archived log and
+    marked with the host it came from. `local` holds the UUIDs with a log under
+    $CLAUDE_CONFIG_DIR: an archived session that this machine exported and
+    still holds is one of this machine's own sessions and is left out."""
     archive = sessions_dir()
     if not archive.is_dir():
         return []
-    by_uuid = {s.uuid: s for s in local}
     cache = load_cache()
     dirty = False
     imported = []
@@ -734,33 +768,55 @@ def discover_imported(local: list[Session]) -> list[Session]:
         uuid = mf.parent.name
         if not _UUID_RE.fullmatch(uuid):
             continue
-        origin = str(read_import_manifest(uuid).get("host") or "unknown")
-        s = by_uuid.get(uuid)
-        if s is None:
-            log = mf.parent / "project" / f"{uuid}.jsonl"
-            try:
-                s, rewritten = _cached_session(cache, log, load_session)
-            except OSError:
-                continue
-            dirty = dirty or rewritten
-            if s is None:
-                continue
-            # Every other log beside an archived session's is one of its subagents'.
-            s.sidechains = sorted(p for p in log.parent.glob("*.jsonl") if p != log)
-            imported.append(s)
-        elif origin == host_name():
+        record = read_import_manifest(uuid)
+        origin = str(record.get("host") or "unknown")
+        # ponytail: machines are told apart by host name. Two machines that
+        # share one take each other's staged sessions for their own; record a
+        # per-machine identifier in the manifest if that happens.
+        if uuid in local and origin == host_name():
             continue
+        log = mf.parent / "project" / f"{uuid}.jsonl"
+        try:
+            s, rewritten = _cached_session(cache, log, load_session)
+        except OSError:
+            continue
+        dirty = dirty or rewritten
+        if s is None:
+            continue
+        # Every other log beside an archived session's is one of its subagents'.
+        s.sidechains = sorted(p for p in log.parent.glob("*.jsonl") if p != log)
         s.origin = origin
+        s.parent_session = str(record.get("parent_session") or "")
+        imported.append(s)
     if dirty:
         save_cache(cache)
     return imported
 
 
+def _discover(root: Path) -> tuple[list[Session], list[Session]]:
+    """(this machine's own sessions, imported sessions). An imported session is
+    read from the session archive, so the copy that `quarry resume` staged for
+    it under `root` is left out of the first list."""
+    local = discover(root)
+    imported = discover_imported({s.uuid for s in local})
+    staged = {s.uuid for s in imported}
+    forks = load_forks()
+    local = [s for s in local if s.uuid not in staged]
+    for s in local:
+        s.parent_session = forks.get(s.uuid, "")
+    return local, imported
+
+
+def discover_local(root: Path) -> list[Session]:
+    """This machine's own sessions, each fork marked with its parent session."""
+    return _discover(root)[0]
+
+
 def discover_all(root: Path) -> list[Session]:
     """Everything `quarry ls` lists: local sessions, imported sessions and
     claude.ai chats."""
-    local = discover(root)
-    return local + discover_imported(local) + discover_chats()
+    local, imported = _discover(root)
+    return local + imported + discover_chats()
 
 
 def resume_verdict(root: Path, session: Session) -> tuple[bool, str]:
@@ -794,9 +850,24 @@ def resume_notes(session: Session) -> list[str]:
     return []
 
 
+def _earlier_copy(old: Path, new: Path) -> bool:
+    """True when `old` holds the leading bytes of the longer file `new`."""
+    size = old.stat().st_size
+    if size >= new.stat().st_size:
+        return False
+    with old.open("rb") as a, new.open("rb") as b:
+        while size:
+            chunk = a.read(min(size, 1 << 20))
+            if not chunk or chunk != b.read(len(chunk)):
+                return False
+            size -= len(chunk)
+    return True
+
+
 def stage_import(root: Path, session: Session) -> None:
     """Copy an imported session's files under `root`, where `claude --resume`
-    finds them. A file that already exists there is left as it is."""
+    finds them. A file staged from an earlier export is replaced. Any other
+    file that already exists there is left as it is."""
     src = sessions_dir() / session.uuid
     project_dir = read_import_manifest(session.uuid).get("project_dir")
     if not _safe_name(project_dir):
@@ -805,7 +876,11 @@ def stage_import(root: Path, session: Session) -> None:
                        (src / "file-history", root / "file-history" / session.uuid)):
         for f in sorted(tree.rglob("*")):
             target = dest / f.relative_to(tree)
-            if f.is_file() and not target.exists():
+            # ponytail: a log only grows, so a copy staged from an earlier export
+            # is recognized as a prefix of the archived file. A staged copy that
+            # this machine wrote to is kept; record a checksum per staged file
+            # if such copies must be told from archived ones exactly.
+            if f.is_file() and (not target.exists() or _earlier_copy(target, f)):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(f, target)
 

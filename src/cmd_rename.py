@@ -156,7 +156,7 @@ def main(argv: list[str]) -> int:
     template = args.template or cfg.default_template
     pal = cs.Palette(cs.color_enabled(args.color, sys.stdout))
 
-    sessions = cs.discover(root)
+    sessions = cs.discover_local(root)
     targets = resolve_targets(sessions, args.selector, args.retitle, root, os.getcwd())
     if not targets:
         print("no sessions to rename", file=sys.stderr)

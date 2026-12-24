@@ -10,8 +10,9 @@ Reads two kinds of source and tells them apart by content:
                             into the chat archive.
 
 `quarry ls` and `quarry fzf` list both beside local Claude Code sessions. An
-item is written when it is new or more recent than the archived copy, and an
-archived item stays when a later source omits it.
+item is recognized by its UUID. It is written when it is new or more recent
+than the archived copy, and an archived item stays when a later source omits
+it. Each item written is named on a line of its own, above the counts.
 """
 
 from __future__ import annotations
@@ -51,11 +52,20 @@ def is_bundle(path: Path) -> bool:
         return cs.BUNDLE_MANIFEST in z.namelist()
 
 
-def import_bundle(path: Path) -> list[str]:
-    """Unpack a quarry session bundle; one outcome per session."""
+def named(item, key: str) -> str:
+    """The line that names an imported item: its short UUID, then the string
+    it holds under `key`."""
+    if not isinstance(item, dict):
+        return ""
+    return f"{cs.printable(item.get('uuid'), 8)}  {cs.printable(item.get(key))}".rstrip()
+
+
+def import_bundle(path: Path) -> list[tuple[str, str]]:
+    """Unpack a quarry session bundle; one (outcome, name) per session."""
     with zipfile.ZipFile(path) as z:
         manifest = cs.read_bundle_manifest(z)
-        return [cs.store_bundle_session(z, manifest, entry) for entry in manifest["sessions"]]
+        return [(cs.store_bundle_session(z, manifest, entry), named(entry, "title"))
+                for entry in manifest["sessions"]]
 
 
 def read_export(path: Path) -> list:
@@ -80,21 +90,22 @@ def read_export(path: Path) -> list:
     return convs
 
 
-def import_chats(path: Path) -> list[str]:
+def import_chats(path: Path) -> list[tuple[str, str]]:
     """Write the conversations of a claude.ai data export into the chat
-    archive; one outcome per conversation."""
+    archive; one (outcome, name) per conversation."""
     convs = read_export(path)
     if not convs:
         raise ValueError(f"no {EXPORT_FILE} with conversations found")
-    return [cs.store_chat(c) for c in convs]
+    return [(cs.store_chat(c), named(c, "name")) for c in convs]
 
 
 # One importer per kind of source. `accepts` inspects a source and changes no
-# file; `run` imports it and returns one outcome per item ('added', 'updated',
-# 'unchanged' or 'skipped'); `archive` is where the items land; `skipped` says
-# what a skipped item lacked. A source goes to the first importer that accepts
-# it. The claude.ai importer stands last and accepts every source, so a source
-# that no importer reads is reported with that importer's error.
+# file; `run` imports it and returns one (outcome, name) per item, the outcome
+# being 'added', 'updated', 'unchanged' or 'skipped'; `archive` is where the
+# items land; `skipped` says what a skipped item lacked. A source goes to the
+# first importer that accepts it. The claude.ai importer stands last and
+# accepts every source, so a source that no importer reads is reported with
+# that importer's error.
 Importer = namedtuple("Importer", "accepts run archive skipped")
 IMPORTERS = (
     Importer(is_bundle, import_bundle, cs.sessions_dir, "no session UUID or log"),
@@ -109,10 +120,14 @@ def main(argv: list[str]) -> int:
         path = Path(raw)
         try:
             importer = next(i for i in IMPORTERS if i.accepts(path))
-            counts.setdefault(importer, Counter()).update(importer.run(path))
+            outcomes = importer.run(path)
         except (OSError, ValueError, zipfile.BadZipFile) as e:
             print(f"quarry import: {raw}: {e}", file=sys.stderr)
             return 1
+        for outcome, name in outcomes:
+            if outcome in ("added", "updated"):
+                print(f"{outcome:<8} {name}")
+        counts.setdefault(importer, Counter()).update(outcome for outcome, _ in outcomes)
 
     for importer, tally in counts.items():
         print(f"{importer.archive()}: {tally['added']} added, {tally['updated']} updated, "

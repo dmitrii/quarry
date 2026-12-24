@@ -124,7 +124,16 @@ def print_chat_detail(s: cs.Session, pal: cs.Palette, width: int) -> None:
         _row(pal, "Last prompt", _preview(pal, stats["last_prompt"], width))
 
 
-def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> None:
+def _relative(pal: cs.Palette, s: cs.Session) -> str:
+    """One line naming a session related to the one in the detail view."""
+    return (f"{s.uuid[:8]}  {cs.clean_line(s.title or s.ai_title or '')}"
+            + (pal.dim(f"  (imported from {s.origin})") if s.origin else ""))
+
+
+def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int,
+                 sessions: tuple | list = ()) -> None:
+    """Print one session in detail. `sessions` is the full listing, which names
+    the session's parent and its forks."""
     if s.deleted:
         print_deleted_detail(s, pal, width)
         return
@@ -167,6 +176,13 @@ def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> N
         if s.cwd and os.path.normpath(s.cwd) != os.path.normpath(os.getcwd()):
             cmd = f"cd {shlex.quote(s.cwd)} && {cmd}"
         _row(pal, "Resume", pal.dim(cmd))
+
+    if s.parent_session:
+        parent = next((x for x in sessions if x.uuid == s.parent_session), None)
+        _row(pal, "Fork of", _relative(pal, parent) if parent
+             else f"{s.parent_session}  " + pal.dim("(absent here)"))
+    for i, fork in enumerate(x for x in sessions if x.parent_session == s.uuid):
+        _row(pal, "" if i else "Forks", _relative(pal, fork))
 
     _row(pal, "User prompts", str(stats["user_prompts"]))
     _row(pal, "Agent replies", str(stats["assistant_msgs"]))
@@ -265,7 +281,7 @@ def main(argv: list[str]) -> int:
                 print(f"no session matches '{args.query}'", file=sys.stderr)
             return 1
         width = shutil.get_terminal_size(fallback=(80, 24)).columns
-        print_detail(match, pal, now, width)
+        print_detail(match, pal, now, width, sessions)
         return 0
 
     # Scripted (non-interactive) sessions are hidden by default; -a reveals them

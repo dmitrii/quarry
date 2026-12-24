@@ -1,7 +1,8 @@
 # PURPOSE: Tests moving Claude Code sessions between machines: `quarry export`
 # packing a bundle, `quarry import` unpacking it into the session archive,
 # `quarry ls` and `quarry cat` reading an imported session, the check that
-# decides whether it can resume, and `quarry resume` continuing it as a fork.
+# decides whether it can resume, `quarry resume` continuing it as a fork, and
+# the parent_session record that ties a fork to the session it continues.
 # Two sets of directories stand in for two machines. Every fixture is synthetic.
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ LAUNCHER = ROOT / "bin" / "quarry-fzf"
 ALPHA = "d0809692-f479-402f-b302-4c880634577a"
 BETA = "11111111-2222-4333-8444-555555555555"
 GAMMA = "99999999-2222-4333-8444-555555555555"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CHAT = "0a1b2c3d-1111-4222-8333-444455556666"
 
 ORG = "org-uuid-of-machine-a"
@@ -135,9 +137,24 @@ class Base(unittest.TestCase):
         self.export("2026-12-01-alpha", "-f", "-o", str(dest), *args)
         return dest
 
+    def bundle_from_elsewhere(self) -> Path:
+        """The same bundle as if another host exported it. Both machines of a
+        test share this host's name, which quarry reads as one machine."""
+        bundle = self.bundle()
+        self.rewrite(bundle, lambda m: m.update(host="elsewhere"))
+        return bundle
+
     def manifest(self, bundle: Path) -> dict:
         with zipfile.ZipFile(bundle) as z:
             return json.loads(z.read("quarry-manifest.json"))
+
+    def reply(self, log: Path, text: str) -> None:
+        """Append one assistant reply to a session log."""
+        with log.open("a") as fh:
+            fh.write(json.dumps({"type": "assistant", "sessionId": ALPHA, "cwd": str(self.work),
+                                 "timestamp": "2026-12-02T10:00:00.000Z",
+                                 "message": {"role": "assistant",
+                                             "content": [{"type": "text", "text": text}]}}) + "\n")
 
     def rewrite(self, bundle: Path, edit, extra=None) -> None:
         """Rewrite a bundle with its manifest passed through `edit`, plus the
@@ -229,8 +246,9 @@ class Export(Base):
 class Import(Base):
     def test_an_imported_session_is_listed_read_and_searched(self):
         out = self.b.run("import", str(self.bundle()))
-        self.assertEqual(out.stdout.strip(),
-                         f"{self.b.data / 'quarry' / 'sessions'}: 1 added, 0 updated, 0 unchanged")
+        self.assertEqual(out.stdout.splitlines(), [
+            f"added    {ALPHA[:8]}  2026-12-01-alpha",
+            f"{self.b.data / 'quarry' / 'sessions'}: 1 added, 0 updated, 0 unchanged"])
         self.assertEqual(self.b.tsv(), {ALPHA: f"{self.work}@{HOST}"})
         self.assertIn(REPLY, self.b.run("cat", "alpha").stdout)
         self.assertIn(REPLY, self.b.run("ls", "--tsv", "--scope", "replies").stdout)
@@ -243,17 +261,22 @@ class Import(Base):
     def test_a_second_import_changes_nothing_and_a_later_export_updates(self):
         bundle = self.bundle()
         self.b.run("import", str(bundle))
-        self.assertIn("0 added, 0 updated, 1 unchanged", self.b.run("import", str(bundle)).stdout)
-        self.assertIn("0 added, 1 updated, 0 unchanged",
-                      self.b.run("import", str(self.bundle())).stdout)
+        again = self.b.run("import", str(bundle)).stdout
+        self.assertIn("0 added, 0 updated, 1 unchanged", again)
+        self.assertNotIn(ALPHA[:8], again)   # only an item that was written is named
+        later = self.b.run("import", str(self.bundle())).stdout
+        self.assertIn("0 added, 1 updated, 0 unchanged", later)
+        self.assertIn(f"updated  {ALPHA[:8]}  2026-12-01-alpha", later)
 
     def test_a_bundle_and_a_claude_ai_export_import_in_one_call(self):
         export = self.tmp / "conversations.json"
         export.write_text(json.dumps([{"uuid": CHAT, "name": "A chat", "chat_messages": []}]))
         lines = self.b.run("import", str(self.bundle()), str(export)).stdout.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertIn("sessions: 1 added", lines[0])
-        self.assertIn("chats: 1 added", lines[1])
+        self.assertEqual(lines[:2], [f"added    {ALPHA[:8]}  2026-12-01-alpha",
+                                     f"added    {CHAT[:8]}  A chat"])
+        self.assertEqual(len(lines), 4)
+        self.assertIn("sessions: 1 added", lines[2])
+        self.assertIn("chats: 1 added", lines[3])
 
     def test_a_path_outside_the_sessions_own_files_is_refused(self):
         # The first path leaves the archive; the second would reach a project's
@@ -317,8 +340,8 @@ class Resume(Base):
     def test_an_imported_session_is_staged_and_resumes_as_a_fork(self):
         self.b.run("import", str(self.bundle("--file-history")))
         out = self.resume(self.b, ALPHA)
-        self.assertEqual(out.stdout.strip(),
-                         f"CLAUDE-STUB cwd={self.work} args=--resume {ALPHA} --fork-session")
+        self.assertRegex(out.stdout.strip(), f"^CLAUDE-STUB cwd={re.escape(str(self.work))} "
+                         f"args=--resume {ALPHA} --fork-session --session-id {UUID}$")
         project = self.b.claude / "projects" / "-work-proj"
         for staged in (project / f"{ALPHA}.jsonl", project / ALPHA / "tool-results" / "out.txt",
                        self.b.claude / "file-history" / ALPHA / "abc@v1"):
@@ -347,6 +370,71 @@ class Resume(Base):
         self.resume(self.b, ALPHA)
         self.assertEqual(self.b.tsv(), {ALPHA: f"{self.work}@elsewhere"})
         self.assertIn("--fork-session", self.resume(self.b, ALPHA).stdout)
+
+    def staged(self) -> Path:
+        return self.b.claude / "projects" / "-work-proj" / f"{ALPHA}.jsonl"
+
+    def test_a_later_export_is_read_and_restaged_after_a_resume(self):
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.resume(self.b, ALPHA)
+        self.reply(self.a.claude / "projects" / "-work-proj" / f"{ALPHA}.jsonl", "LATERTOKEN")
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.assertIn("LATERTOKEN", self.b.run("cat", ALPHA).stdout)
+        self.assertNotIn("LATERTOKEN", self.staged().read_text())
+        self.resume(self.b, ALPHA)
+        self.assertIn("LATERTOKEN", self.staged().read_text())
+
+    def test_a_staged_copy_that_this_machine_changed_is_kept(self):
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.resume(self.b, ALPHA)
+        self.reply(self.staged(), "LOCALTOKEN")
+        self.reply(self.a.claude / "projects" / "-work-proj" / f"{ALPHA}.jsonl", "LATERTOKEN")
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.resume(self.b, ALPHA)
+        self.assertIn("LOCALTOKEN", self.staged().read_text())
+        self.assertNotIn("LATERTOKEN", self.staged().read_text())
+
+    def test_export_and_rename_leave_a_staged_copy_alone(self):
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.resume(self.b, ALPHA)
+        for command in (("export", "-n", ALPHA), ("rename", "-n", ALPHA)):
+            out = self.b.run(*command, cwd=self.out, check=False)
+            self.assertNotIn("2026-12-01-alpha", out.stdout, command)
+
+    def test_rm_removes_the_staged_copy_and_keeps_the_archive(self):
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        self.resume(self.b, ALPHA)
+        self.b.run("rm", "-f", ALPHA)
+        self.assertFalse(self.staged().exists())
+        self.assertEqual(self.b.tsv(), {ALPHA: f"{self.work}@elsewhere"})
+
+    def test_a_fork_records_its_parent_session(self):
+        self.b.run("import", str(self.bundle_from_elsewhere()))
+        fork = re.search(f"--session-id ({UUID})", self.resume(self.b, ALPHA).stdout).group(1)
+        forks = json.loads((self.b.data / "quarry" / "forks.json").read_text())
+        self.assertEqual(forks, {fork: {"parent_session": ALPHA}})
+        # Claude Code writes the fork's log under the ID quarry chose.
+        self.b.session(fork, "2026-12-03-fork", self.work)
+        self.assertRegex(self.b.run("ls", fork).stdout,
+                         rf"Fork of\s+{ALPHA[:8]}  2026-12-01-alpha  \(imported from elsewhere\)")
+        self.assertRegex(self.b.run("ls", ALPHA).stdout, rf"Forks\s+{fork[:8]}  2026-12-03-fork")
+
+        # The record travels in a bundle: machine A learns which of its sessions
+        # the fork continues.
+        bundle = self.out / "fork.zip"
+        self.b.run("export", fork, "-o", str(bundle))
+        self.assertEqual(self.manifest(bundle)["sessions"][0]["parent_session"], ALPHA)
+        self.a.run("import", str(bundle))
+        self.assertRegex(self.a.run("ls", fork).stdout,
+                         rf"Fork of\s+{ALPHA[:8]}  2026-12-01-alpha\n")
+        self.assertRegex(self.a.run("ls", ALPHA).stdout, rf"Forks\s+{fork[:8]}  2026-12-03-fork  "
+                         rf"\(imported from {re.escape(HOST)}\)")
+
+    def test_a_parent_session_that_is_no_uuid_is_dropped_at_import(self):
+        bundle = self.bundle()
+        self.rewrite(bundle, lambda m: m["sessions"][0].update(parent_session="../elsewhere"))
+        self.b.run("import", str(bundle))
+        self.assertNotIn("Fork of", self.b.run("ls", ALPHA).stdout)
 
     def test_a_bundle_imported_where_it_was_exported_leaves_the_session_local(self):
         self.a.run("import", str(self.bundle()))

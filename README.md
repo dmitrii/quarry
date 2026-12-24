@@ -354,10 +354,13 @@ Continues one session in Claude Code. `quarry fzf` runs this command on `enter`.
 - **A local session** resumes in its launch directory: `cd <dir> && claude --resume <uuid>`.
   quarry refuses while the session is open in a live process.
 - **An imported session** resumes as a fork. quarry copies its files from the session
-  archive into `$CLAUDE_CONFIG_DIR` and runs `claude --resume <uuid> --fork-session`, so
-  Claude Code continues it under a new session ID. The session on the exporting machine
-  keeps its ID and stays resumable there. The fork starts in the launch directory, or in
-  the current directory when the launch directory is absent on this machine.
+  archive into `$CLAUDE_CONFIG_DIR` and runs
+  `claude --resume <uuid> --fork-session --session-id <fork uuid>`, so Claude Code
+  continues it under a new session ID that quarry picks. The session on the exporting
+  machine keeps its ID and stays resumable there. The fork starts in the launch
+  directory, or in the current directory when the launch directory is absent on this
+  machine. Each resume copies the archived files again when a later import replaced
+  them, so the fork continues the latest import.
 - **A claude.ai chat** opens in the browser.
 
 **When an imported session can resume.** Claude Code refuses a conversation that another
@@ -366,6 +369,23 @@ exporting machine's signed-in organization and of its `ANTHROPIC_BASE_URL`, and
 `quarry resume` compares both with this machine's. On a difference the session is view
 only: `quarry ls <uuid>` names the reason and `quarry cat` prints the transcript.
 `--force` skips the comparison and lets Claude Code decide.
+
+**Forks and their parent session.** Claude Code keeps no reference from a fork's log to
+the session it continues. quarry therefore records one for each fork it starts:
+`~/.local/share/quarry/forks.json` maps the fork's UUID to its `parent_session`, the UUID
+of the imported session. `quarry export` writes the `parent_session` of a fork into the
+bundle manifest, and `quarry import` keeps it, so the record follows the fork to another
+machine. The detail view shows both directions:
+
+```
+$ quarry ls 1b2c3d4e
+  Fork of         9f3c1a2e  2026-01-12-debug-flaky-test  (imported from workmac)
+
+$ quarry ls 9f3c1a2e
+  Forks           1b2c3d4e  2026-01-14-flaky-test-fix
+```
+
+A fork that `claude --resume <uuid> --fork-session` starts outside quarry has no record.
 
 ## `quarry export`
 
@@ -394,7 +414,8 @@ $ quarry export '2026-01-*' -o january.zip
   directory with stored tool output. `--file-history` adds the file-edit snapshots, which
   are copies of the files the session edited. The manifest `quarry-manifest.json` adds the
   host name, the launch directory, the `origin` URL without credentials, the `HEAD` commit
-  at export, the two fingerprints, and a SHA-256 of each file.
+  at export, the two fingerprints, the `parent_session` of a fork, and a SHA-256 of each
+  file.
 - **Review a bundle before it leaves the machine.** A log holds everything the session
   printed, read and ran. The bundle file is readable by its owner only.
 
@@ -413,16 +434,22 @@ that recognizes its content:
 | a claude.ai export `.zip`, an unpacked export folder, or a `conversations.json` | claude.ai data export | `~/.local/share/quarry/chats/` |
 
 Both archives sit under `$XDG_DATA_HOME` when that is set, are owner-only, and belong to
-quarry. Import does not write under `$CLAUDE_CONFIG_DIR`. An item is written when it is new
-or more recent than the archived copy, and an archived item stays when a later source
-omits it. `src/cmd_import.py` keeps one entry per importer in `IMPORTERS`.
+quarry. Import does not write under `$CLAUDE_CONFIG_DIR`. `src/cmd_import.py` keeps one
+entry per importer in `IMPORTERS`.
 
-### Session bundles
+**An item that was imported before** is recognized by its UUID, so a second import of the
+same source writes no duplicate. An item is written when it is new or more recent than the
+archived copy, and an archived item stays when a later source omits it. Import names each
+item it writes on a line of its own and ends with the counts per archive:
 
 ```
 $ quarry import january.zip
-/Users/you/.local/share/quarry/sessions: 14 added, 0 updated, 0 unchanged
+added    9f3c1a2e  2026-01-12-debug-flaky-test
+updated  4d5e6f70  2026-01-09-release-notes
+/Users/you/.local/share/quarry/sessions: 1 added, 1 updated, 12 unchanged
 ```
+
+### Session bundles
 
 An imported session is listed, searched and read like a local one. Its directory column
 shows the launch directory, then the exporting host:
@@ -434,10 +461,13 @@ $ quarry ls -l
 
 The detail view's `Resume` row says whether this machine can resume the session (see
 [`quarry resume`](#quarry-resume)). A bundle that carries a later export of a session
-replaces the archived copy. Import checks each file against the manifest's SHA-256 and
-refuses a bundle that names a path outside the session's own archive directory. A resumed
-log becomes Claude's context, so import bundles that you exported yourself. `quarry rm`
-and `quarry rename` act on local sessions only.
+replaces the archived copy, and quarry reads an imported session from the archive, so the
+listing, the search and the transcript show the latest import. Import checks each file
+against the manifest's SHA-256 and refuses a bundle that names a path outside the
+session's own archive directory. A resumed log becomes Claude's context, so import bundles
+that you exported yourself. `quarry rename` and `quarry export` act on local sessions
+only. `quarry rm` removes the copy that a resume placed under `$CLAUDE_CONFIG_DIR` and
+leaves the archive as it is.
 
 ### claude.ai chats
 
@@ -482,7 +512,7 @@ and artifact bodies, so keep the export `.zip` if you want its other contents.
 
 **Backing up.** Your history lives in three directories: `$CLAUDE_CONFIG_DIR/projects`
 for Claude Code transcripts, the chat archive for claude.ai chats, and the session
-archive for imported sessions.
+archive for imported sessions. `forks.json` sits beside the two archives.
 
 ## Completions
 

@@ -81,7 +81,7 @@ def default_output(sessions: list[cs.Session]) -> Path:
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     root = cs.config_dir()
-    sessions = cs.discover(root)
+    sessions = cs.discover_local(root)
 
     chosen: dict[str, cs.Session] = {}   # by UUID, so overlapping selectors pack a session once
     for selector in args.selectors:

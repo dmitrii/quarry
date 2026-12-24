@@ -4,8 +4,9 @@
 A local session resumes in its launch directory. An imported session resumes
 as a fork: quarry copies its files under $CLAUDE_CONFIG_DIR and Claude Code
 continues it under a new session ID, so the copy on the exporting machine and
-the copy here never share one ID. A claude.ai chat opens in the browser. This
-is the command `quarry fzf` runs on enter.
+the copy here never share one ID. quarry picks that ID and records the imported
+session as the fork's parent_session. A claude.ai chat opens in the browser.
+This is the command `quarry fzf` runs on enter.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import argparse
 import os
 import shutil
 import sys
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import claude_sessions as cs  # noqa: E402
@@ -66,11 +68,13 @@ def main(argv: list[str]) -> int:
         if not ok and not args.force:
             return refuse(f"{why}. `quarry cat {match.uuid[:8]}` prints its transcript; "
                           f"`quarry resume --force` tries the resume anyway.")
+        fork = str(uuid.uuid4())
         try:
             cs.stage_import(root, match)
+            cs.record_fork(fork, match.uuid)
         except (OSError, ValueError) as e:
             return refuse(str(e))
-        command.append("--fork-session")
+        command += ["--fork-session", "--session-id", fork]
         if not (launch_dir and os.path.isdir(launch_dir)):
             launch_dir = os.getcwd()   # Claude Code starts the fork where it is launched
     elif match.open:
