@@ -49,6 +49,7 @@ class Session:
     is_scripted: bool = False      # launched programmatically (enqueued opening prompt)
     parent: str | None = None      # for a sidechain, the session it was spawned from
     sidechains: list[Path] = field(default_factory=list)  # child sidechain logs
+    chat: bool = False             # a claude.ai conversation from the chat archive
 
     @property
     def display_name(self) -> str:
@@ -251,7 +252,7 @@ def _entry_from_session(s: Session | None, size: int, mtime: int) -> dict:
                  last=s.last.isoformat() if s.last else None,
                  log_bytes=s.log_bytes,
                  is_sidechain=s.is_sidechain, is_scripted=s.is_scripted,
-                 parent=s.parent)
+                 parent=s.parent, chat=s.chat)
     return e
 
 
@@ -264,7 +265,21 @@ def _session_from_entry(path: Path, e: dict) -> Session | None:
         last=parse_ts(e["last"]) if e.get("last") else None,
         ai_title=e.get("ai_title"), path=path, log_bytes=e.get("log_bytes", 0),
         is_sidechain=e.get("is_sidechain", False),
-        is_scripted=e.get("is_scripted", False), parent=e.get("parent"))
+        is_scripted=e.get("is_scripted", False), parent=e.get("parent"),
+        chat=e.get("chat", False))
+
+
+def _cached_session(cache: dict, path: Path, loader) -> tuple[Session | None, bool]:
+    """`loader(path)` memoized in `cache` by the file's (size, mtime). Returns
+    the session and whether the cache entry was rewritten. Raises OSError when
+    the file cannot be read."""
+    size, mtime = _stat_key(path)
+    key = str(path)
+    e = cache.get(key)
+    fresh = isinstance(e, dict) and e.get("size") == size and e.get("mtime") == mtime
+    if not fresh:
+        e = cache[key] = _entry_from_session(loader(path), size, mtime)
+    return _session_from_entry(path, e), not fresh
 
 
 def discover(root: Path) -> list[Session]:
@@ -281,18 +296,12 @@ def discover(root: Path) -> list[Session]:
     for jsonl in projects.glob("*/*.jsonl"):
         if not jsonl.is_file():
             continue
-        key = str(jsonl)
-        seen.add(key)
+        seen.add(str(jsonl))
         try:
-            size, mtime = _stat_key(jsonl)
+            s, rewritten = _cached_session(cache, jsonl, load_session)
         except OSError:
             continue
-        e = cache.get(key)
-        if not (isinstance(e, dict) and e.get("size") == size and e.get("mtime") == mtime):
-            e = _entry_from_session(load_session(jsonl), size, mtime)
-            cache[key] = e
-            dirty = True
-        s = _session_from_entry(jsonl, e)
+        dirty = dirty or rewritten
         if s is None:
             continue
         if s.is_sidechain:
@@ -315,6 +324,152 @@ def discover(root: Path) -> list[Session]:
     if dirty:
         save_cache(cache)
     return sessions
+
+
+# ── claude.ai chats ──────────────────────────────────────────────────────────
+#
+# Conversations from the claude.ai chat product. `quarry import` copies them out
+# of an account data export into the chat archive: quarry's own data directory,
+# one <uuid>.json per conversation, each holding the export's conversation
+# object. Files under $CLAUDE_CONFIG_DIR are left alone.
+
+CHAT_DIR_LABEL = "claude.ai"   # shown where a session shows its launch directory
+
+
+def chats_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME")
+    root = Path(base) if base else Path.home() / ".local" / "share"
+    return root / "quarry" / "chats"
+
+
+def chat_url(uuid: str) -> str:
+    return f"https://claude.ai/chat/{uuid}"
+
+
+def chat_ts(raw) -> datetime | None:
+    """parse_ts() for a chat timestamp. One without a UTC offset is read as UTC,
+    so it sorts against the offset-aware timestamps of Claude Code sessions."""
+    dt = parse_ts(raw)
+    return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+
+def read_chat(path: Path) -> dict:
+    """The conversation object in one archive file ({} when unreadable)."""
+    try:
+        conv = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return conv if isinstance(conv, dict) else {}
+
+
+def load_chat(path: Path) -> Session | None:
+    conv = read_chat(path)
+    if not conv:
+        return None
+    name = conv.get("name")
+    return Session(
+        uuid=path.stem,
+        title=(name.strip() or None) if isinstance(name, str) else None,
+        cwd=CHAT_DIR_LABEL,
+        started=chat_ts(conv.get("created_at")), last=chat_ts(conv.get("updated_at")),
+        path=path, log_bytes=path.stat().st_size, chat=True)
+
+
+def discover_chats() -> list[Session]:
+    """Every conversation in the chat archive, memoized in the discovery cache."""
+    d = chats_dir()
+    if not d.is_dir():
+        return []
+    cache = load_cache()
+    dirty = False
+    chats = []
+    for f in d.glob("*.json"):
+        try:
+            s, rewritten = _cached_session(cache, f, load_chat)
+        except OSError:
+            continue
+        dirty = dirty or rewritten
+        if s is not None:
+            chats.append(s)
+    if dirty:
+        save_cache(cache)
+    return chats
+
+
+def store_chat(conv) -> str:
+    """Write one exported conversation into the chat archive and report the
+    outcome: 'added', 'updated', 'unchanged' (the archived copy is at least as
+    recent), or 'skipped' (the object is not a conversation). A conversation
+    that claude.ai no longer exports keeps its archived copy."""
+    uuid = conv.get("uuid") if isinstance(conv, dict) else None
+    # The uuid becomes the file name, so only a bare UUID is accepted.
+    if not (isinstance(uuid, str) and _UUID_RE.fullmatch(uuid)):
+        return "skipped"
+    d = chats_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)   # owner-only, like projects/
+    target = d / f"{uuid}.json"
+    outcome = "added"
+    if target.exists():
+        old = chat_ts(read_chat(target).get("updated_at"))
+        new = chat_ts(conv.get("updated_at"))
+        if old and not (new and new > old):
+            return "unchanged"
+        outcome = "updated"
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(conv, indent=1), encoding="utf-8")
+    tmp.replace(target)   # atomic swap so a reader never sees a partial conversation
+    return outcome
+
+
+def _chat_messages(conv: dict) -> list[dict]:
+    msgs = conv.get("chat_messages")
+    return [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+
+
+def _chat_message_text(msg: dict, thinking: bool = False) -> str:
+    """One chat message as a single line: its text blocks, plus its thinking
+    blocks when `thinking`. A message without content blocks carries its body
+    in a bare `text` field."""
+    content = msg.get("content")
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    # A text block keeps its body under "text", a thinking block under "thinking".
+    kinds = ("text", "thinking") if thinking else ("text",)
+    parts = ([b.get(b["type"]) for b in blocks if b.get("type") in kinds]
+             if blocks else [msg.get("text")])
+    return " ".join(" ".join(p for p in parts if isinstance(p, str)).split())
+
+
+def scan_chat_text(path: Path, *, replies: bool, thinking: bool = False) -> str:
+    """scan_text() for a chat: everything you typed, plus Claude's replies when
+    `replies` and its thinking blocks when `thinking`."""
+    parts = []
+    for m in _chat_messages(read_chat(path)):
+        if m.get("sender") == "human":
+            parts.append(_chat_message_text(m))
+        elif replies:
+            parts.append(_chat_message_text(m, thinking))
+    return " ".join(p for p in parts if p)
+
+
+def analyze_chat(session: Session) -> dict:
+    """analyze() for a chat: turn counts, model, and prompt previews."""
+    assert session.path is not None
+    conv = read_chat(session.path)
+    prompts = replies = 0
+    first_prompt = last_prompt = None
+    for m in _chat_messages(conv):
+        if m.get("sender") != "human":
+            replies += 1
+            continue
+        prompts += 1
+        text = _chat_message_text(m)
+        if text:
+            first_prompt = first_prompt or text
+            last_prompt = text
+    model = conv.get("model")
+    return {"user_prompts": prompts, "assistant_msgs": replies,
+            "model": model if isinstance(model, str) else None,
+            "first_prompt": first_prompt, "last_prompt": last_prompt}
 
 
 _LAST_META_KEYS = ("lastDuration", "lastCost", "lastTotalInputTokens",

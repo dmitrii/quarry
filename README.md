@@ -12,6 +12,8 @@ the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
 - **`quarry rename`** — set session titles from a template, in bulk or one at a time.
 - **`quarry fzf`** — interactively find a session (fuzzy over names/prompts/replies) and
   resume it. Requires [`fzf`](https://github.com/junegunn/fzf).
+- **`quarry import`** — copy your claude.ai chats from an account data export into
+  quarry's own archive, so `ls` and `fzf` list them beside Claude Code sessions.
 - **`quarry completions`** — emit a shell completion script (fish/zsh/bash).
 
 > Independent project, not affiliated with or endorsed by Anthropic. Claude and Claude
@@ -227,7 +229,7 @@ provides the whole UI and the keybindings decide what happens to the session you
 
 | key | action |
 |-----|--------|
-| `enter` | **resume** it (`cd <dir> && claude --resume <uuid>`) |
+| `enter` | **resume** it (`cd <dir> && claude --resume <uuid>`); a claude.ai chat opens in the browser |
 | `ctrl-x` | **delete** it (`quarry rm`), then refresh the list |
 | `ctrl-y` | copy its UUID to the clipboard |
 | `tab` | **cycle the search scope**: `names` → `prompts` → `replies` (looping) |
@@ -283,6 +285,54 @@ with `become` the resumed session renders but never receives keyboard input, bec
 doesn't inherit the terminal on stdin. Removed sessions aren't listed (they can't be
 resumed).
 
+## `quarry import`
+
+```
+quarry import <export>...
+```
+
+Copies claude.ai chat conversations into quarry's chat archive. The source is the
+account data export, which is the route Anthropic documents for an individual account:
+
+1. On claude.ai (web or desktop app), open **Settings > Privacy** and click
+   **Export data**.
+2. Anthropic emails a download link. The link expires after 24 hours.
+3. Run `quarry import ~/Downloads/<export>.zip`.
+
+On a Team or Enterprise plan, members see the button once an owner enables "Allow
+members to export their own data".
+
+`<export>` is an export `.zip`, an unpacked export folder, or a `conversations.json`.
+Anthropic can split one export across several archives; pass them all in one command.
+
+**What it writes.** One file per conversation, `~/.local/share/quarry/chats/<uuid>.json`
+(under `$XDG_DATA_HOME` when that is set). Each file holds the export's conversation
+object. The directory is owner-only and belongs to quarry. Import does not write under
+`$CLAUDE_CONFIG_DIR`.
+
+**Importing again.** Import writes a conversation when it is new, or when its
+`updated_at` is later than the archived copy. A conversation you delete on claude.ai
+keeps its archived copy. To pick up new chats, request another export and import it.
+
+**In `ls` and `fzf`.** Chats are listed with Claude Code sessions and show `claude.ai`
+in the directory column. The detail view shows the rows that apply to a chat, with the
+chat's URL in place of the `Resume` command. The `prompts` and `replies` scopes search
+chat text, and the `thinking` toggle in `[search]` applies to chats. `quarry rm` and
+`quarry rename` act on Claude Code sessions only.
+
+```
+$ quarry ls -l
+    486K  Jan 14 16:20  my-app                2026-01-14-add-dark-mode-toggle
+     31K  Jan 13 08:02  claude.ai             Sourdough hydration ratios
+```
+
+**Limits.** Search covers message text. Text extracted from attachments is stored in
+the archive file and is outside the search scopes. The export leaves out uploaded files
+and artifact bodies, so keep the export `.zip` if you want its other contents.
+
+**Backing up.** Your history lives in two directories: `$CLAUDE_CONFIG_DIR/projects`
+for Claude Code transcripts and the chat archive for claude.ai chats.
+
 ## Completions
 
 `quarry completions {fish,zsh,bash}` prints a completion script to stdout;
@@ -313,8 +363,8 @@ every log just to list.
 - `bin/quarry-fzf` — thin shell launcher around `fzf` + `quarry ls`/`quarry rm`.
 - `src/claude_sessions.py` — shared core: discovery, matching, log analysis, artifact
   listing, config, title templating/generation, and formatting.
-- `src/cmd_ls.py`, `src/cmd_rm.py`, `src/cmd_rename.py` — the `ls`, `rm`, and `rename`
-  command implementations.
+- `src/cmd_ls.py`, `src/cmd_rm.py`, `src/cmd_rename.py`, `src/cmd_import.py` — the `ls`,
+  `rm`, `rename`, and `import` command implementations.
 
 ## Data source
 
@@ -323,6 +373,10 @@ the logs, `sessions/<pid>.json` for liveness, and `~/.claude.json` for per-direc
 `lastSessionId` pointers (used to surface removed sessions). These are undocumented Claude
 Code internals (developed against CLI v2.1.x) and may change; the tool degrades gracefully
 when files are missing or unparseable.
+
+claude.ai chats come from the chat archive that `quarry import` fills,
+`$XDG_DATA_HOME/quarry/chats` (default `~/.local/share/quarry/chats`). quarry does not
+contact claude.ai.
 
 ## License
 

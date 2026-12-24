@@ -73,8 +73,11 @@ def emit_tsv(listing, time_key, scope, cfg):
         parts = [s.ai_title or ""]
         if scope in ("prompts", "replies") and s.path:
             replies = scope == "replies"
-            parts.append(cs.scan_text(s.path, replies=replies, thinking=cfg.thinking,
-                                      include_sidechain=cfg.sidechains))
+            parts.append(
+                cs.scan_chat_text(s.path, replies=replies, thinking=cfg.thinking)
+                if s.chat else
+                cs.scan_text(s.path, replies=replies, thinking=cfg.thinking,
+                             include_sidechain=cfg.sidechains))
             if replies and cfg.sidechains:
                 # Subagent transcripts live in their own files; fold their text
                 # into the parent so a subagent's work makes the parent findable.
@@ -88,9 +91,43 @@ def _row(pal, lbl, val):
     print(f"  {pal.label(lbl.ljust(cs.LABEL_W))}  {val}")
 
 
+def _preview(pal, text, width):
+    """A prompt preview fitted to the terminal: wider terminal -> more text."""
+    avail = max(20, width - cs.ROW_PREFIX)
+    if not text:
+        return pal.dim("-")
+    return pal.dim(text if len(text) <= avail else text[: avail - 1] + "…")
+
+
+def print_chat_detail(s: cs.Session, pal: cs.Palette, width: int) -> None:
+    """Detail for a claude.ai chat: the session rows that apply to a conversation
+    with no local process, launch directory, or token accounting."""
+    stats = cs.analyze_chat(s)
+    print(pal.head(s.title or s.uuid) + pal.dim("  (claude.ai chat)"))
+    _row(pal, "Session ID", s.uuid)
+    _row(pal, "Name", s.title if s.title else pal.dim("(untitled)"))
+    _row(pal, "Source", cs.CHAT_DIR_LABEL)
+    _row(pal, "Started", cs.iso(s.started))
+    _row(pal, "Last update", cs.iso(s.last))
+    # A chat continues in the browser, so its URL stands where Resume would.
+    _row(pal, "Open", pal.dim(cs.chat_url(s.uuid)))
+    _row(pal, "User prompts", str(stats["user_prompts"]))
+    _row(pal, "Agent replies", str(stats["assistant_msgs"]))
+    _row(pal, "Log size", cs.human_bytes(s.log_bytes))
+    if stats["model"]:
+        _row(pal, "Model", stats["model"])
+    if stats["first_prompt"]:
+        _row(pal, "First prompt", _preview(pal, stats["first_prompt"], width))
+    if stats["last_prompt"] and stats["last_prompt"] != stats["first_prompt"]:
+        _row(pal, "Last prompt", _preview(pal, stats["last_prompt"], width))
+
+
 def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> None:
     if s.deleted:
         print_deleted_detail(s, pal, width)
+        return
+    if s.chat:
+        print_chat_detail(s, pal, width)
         return
 
     stats = cs.analyze(s)
@@ -138,18 +175,10 @@ def print_detail(s: cs.Session, pal: cs.Palette, now: datetime, width: int) -> N
     if stats["version"]:
         _row(pal, "CLI version", stats["version"])
 
-    # Fit the prompt preview to the terminal: wider terminal -> more text.
-    avail = max(20, width - cs.ROW_PREFIX)
-
-    def preview(text):
-        if not text:
-            return pal.dim("-")
-        return text if len(text) <= avail else text[: avail - 1] + "…"
-
     if stats["first_prompt"]:
-        _row(pal, "First prompt", pal.dim(preview(stats["first_prompt"])))
+        _row(pal, "First prompt", _preview(pal, stats["first_prompt"], width))
     if stats["last_prompt"] and stats["last_prompt"] != stats["first_prompt"]:
-        _row(pal, "Last prompt", pal.dim(preview(stats["last_prompt"])))
+        _row(pal, "Last prompt", _preview(pal, stats["last_prompt"], width))
 
 
 def print_deleted_detail(s: cs.Session, pal: cs.Palette, width: int) -> None:
@@ -200,7 +229,7 @@ def main(argv: list[str]) -> int:
     if args.isopen:
         return 0 if args.isopen in cs.live_sessions(root) else 1
 
-    sessions = cs.discover(root)
+    sessions = cs.discover(root) + cs.discover_chats()
     deleted = cs.deleted_sessions(root)
 
     now = datetime.now(timezone.utc)

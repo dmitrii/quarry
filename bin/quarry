@@ -26,6 +26,7 @@ _BIN = os.path.dirname(os.path.realpath(__file__))
 _SRC = os.path.join(os.path.dirname(_BIN), "src")
 sys.path.insert(0, _SRC)
 
+import cmd_import  # noqa: E402
 import cmd_ls  # noqa: E402
 import cmd_rename  # noqa: E402
 import cmd_rm  # noqa: E402
@@ -54,6 +55,7 @@ commands:
   rm           remove a session's on-disk artifacts
   rename       set session titles from a template (bulk or single)
   fzf          interactively pick a session and resume it (needs fzf)
+  import       copy claude.ai chats from a data export into quarry's archive
   completions  emit a shell completion script (fish | zsh | bash)
 
 Run 'quarry <command> -h' for command-specific options.
@@ -64,7 +66,8 @@ Run 'quarry <command> -h' for command-specific options.
 
 FZF_KEYS = """\
 keys:
-  enter   resume the selected session (cd to its dir, claude --resume)
+  enter   resume the selected session (cd to its dir, claude --resume);
+          a claude.ai chat opens in the browser
   ctrl-x  remove the selected session (quarry rm), then refresh
   ctrl-y  copy the selected session's UUID to the clipboard
   tab     widen the search scope: names -> prompts -> replies
@@ -120,6 +123,8 @@ def main(argv: list[str]) -> int:
         return cmd_rename.main(rest)
     if cmd == "fzf":
         return run_fzf(rest)
+    if cmd == "import":
+        return cmd_import.main(rest)
     if cmd == "completions":
         return run_completions(rest)
 
@@ -166,6 +171,7 @@ complete -c quarry -n __quarry_needs_command -a ls -d 'List sessions'
 complete -c quarry -n __quarry_needs_command -a rm -d 'Remove a session'
 complete -c quarry -n __quarry_needs_command -a rename -d 'Title sessions'
 complete -c quarry -n __quarry_needs_command -a fzf -d 'Interactive picker'
+complete -c quarry -n __quarry_needs_command -a import -d 'Import claude.ai chats'
 complete -c quarry -n __quarry_needs_command -a completions -d 'Emit shell completions'
 complete -c quarry -n __quarry_needs_command -l help -d 'Show usage'
 complete -c quarry -n __quarry_needs_command -l version -d 'Show version and build'
@@ -197,6 +203,9 @@ complete -c quarry -n '__quarry_using_command rename' -l model -x -d 'summary mo
 complete -c quarry -n '__quarry_using_command rename' -l color -x -a 'auto always never' -d 'when to colorize'
 complete -c quarry -n '__quarry_using_command rename' -a '(__quarry_sessions)' -d session
 
+# quarry import (takes export files, so file completion is switched back on)
+complete -c quarry -n '__quarry_using_command import' -F
+
 # quarry completions
 complete -c quarry -n '__quarry_using_command completions' -f -a 'fish zsh bash'
 """
@@ -213,6 +222,7 @@ _quarry() {
     'rm:Remove a session'
     'rename:Title sessions'
     'fzf:Interactive picker'
+    'import:Import claude.ai chats'
     'completions:Emit shell completions'
   )
   opts=(
@@ -250,6 +260,9 @@ _quarry() {
         '--color=[when to colorize]:when:(auto always never)' \
         '*:session:_default'
       ;;
+    import)
+      _arguments '*:export:_files'
+      ;;
     completions)
       _values 'shell' fish zsh bash
       ;;
@@ -268,7 +281,7 @@ _quarry() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   sub="${COMP_WORDS[1]}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "ls rm rename fzf completions --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "ls rm rename fzf import completions --help --version" -- "$cur") )
     return
   fi
   case "$sub" in
@@ -280,6 +293,9 @@ _quarry() {
       ;;
     rename)
       COMPREPLY=( $(compgen -W "-t --template --retitle -n --dry-run --model --color" -- "$cur") )
+      ;;
+    import)
+      COMPREPLY=( $(compgen -f -- "$cur") )
       ;;
     completions)
       COMPREPLY=( $(compgen -W "fish zsh bash" -- "$cur") )

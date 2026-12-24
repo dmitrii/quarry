@@ -3,7 +3,8 @@
 #
 # Thin launcher: feeds `quarry ls --tsv` into fzf; the keybindings decide what
 # happens to the chosen session. fzf provides the entire UI.
-#   enter   pick it -> the wrapper resumes it (cd to its dir, claude --resume)
+#   enter   pick it -> the wrapper resumes it (cd to its dir, claude --resume);
+#           a claude.ai chat opens in the browser
 #   ctrl-x  remove it (quarry rm), then refresh the list
 #   ctrl-y  copy its UUID to the clipboard
 #   tab     widen the search scope: names -> prompts -> replies
@@ -39,7 +40,7 @@ scope_header() {
     replies) a=names;  b=prompts; c=REPLIES ;;
     *)       a=NAMES;  b=prompts; c=replies ;;
   esac
-  printf 'enter resume · ctrl-x delete · ctrl-y copy uuid · tab scope: %s→%s→%s' "$a" "$b" "$c"
+  printf 'enter resume/open · ctrl-x delete · ctrl-y copy uuid · tab scope: %s→%s→%s' "$a" "$b" "$c"
 }
 
 # Internal helpers invoked by fzf (start/reload). State = current scope, in $2.
@@ -81,6 +82,18 @@ line="$(
 
 uuid="${line%%$'\t'*}"
 dir="$(printf '%s' "$line" | cut -f3)"
+
+# A claude.ai chat has no local process to resume: its conversation continues in
+# the browser. `quarry ls --tsv` puts "claude.ai" in the directory column of a
+# chat, a value no launch directory takes because launch directories are absolute.
+if [ "$dir" = "claude.ai" ]; then
+  url="https://claude.ai/chat/$uuid"
+  opener="$(command -v open || command -v xdg-open)" || {
+    echo "No URL opener found (open, xdg-open). Chat URL: $url" >&2
+    exit 1
+  }
+  exec "$opener" "$url"
+fi
 
 # Guard: never resume a session that's currently open in a live process.
 if "$Q" ls --isopen "$uuid"; then
