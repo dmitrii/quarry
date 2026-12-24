@@ -23,9 +23,9 @@ the one exception: `quarry fzf` and the detail view's `Resume` line hand off to
 ## Install
 
 Dependency-free: Python 3.8+ and, for `quarry fzf`, [`fzf`](https://github.com/junegunn/fzf)
-0.59 or later on your `PATH`. The tool runs straight from the checkout; `make install` just symlinks the
-entry point onto your `PATH` (it resolves the symlink to find `src/`, so the repo can stay
-put).
+0.59 or later on your `PATH`. The tool runs straight from the checkout; `make install` just
+symlinks the entry point onto your `PATH` (it resolves the symlink to find `src/`, so the
+repo can stay put).
 
 ```sh
 git clone https://github.com/dmitrii/quarry.git && cd quarry

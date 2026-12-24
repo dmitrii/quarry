@@ -54,7 +54,7 @@ usage: quarry <command> [options]
 commands:
   ls           list sessions (ls-style); pass a UUID/name for a detail view
   cat          print a session's or chat's transcript as text
-  rm          remove a session's on-disk artifacts
+  rm           remove a session's on-disk artifacts
   rename       set session titles from a template (bulk or single)
   fzf          interactively pick a session and resume it (needs fzf)
   import       copy claude.ai chats from a data export into quarry's archive
