@@ -281,8 +281,9 @@ shows `quarry cat <uuid>`, and the query line hides. The keys then act on the tr
 |-----|--------|
 | `up` / `down` | scroll one line |
 | `pgup` / `pgdn` | scroll one page |
-| `enter` | open the transcript full-screen in `less`, where `/` searches; `q` returns to the pane |
+| `enter` | open the transcript full-screen in `$PAGER`, or in `less` when `$PAGER` is unset; in `less`, `/` searches and `q` returns to the pane |
 | `left` | return to the list and the detail view |
+| `alt-up` / `alt-down` | move to the neighbouring session in the list and show its transcript |
 
 Typing, `tab` and `ctrl-x` are switched off in transcript mode, so the list stays as it
 was. `left` and `right` are taken by this mode in the list as well; `ctrl-b` and `ctrl-f`

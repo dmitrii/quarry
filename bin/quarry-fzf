@@ -11,7 +11,8 @@
 #   tab     widen the search scope: names -> prompts -> replies
 # The preview pane is `quarry ls <uuid>` (the detail view). In transcript mode it
 # is `quarry cat <uuid>`: up/down and pgup/pgdn scroll it, enter opens it in
-# less, and left returns to the list.
+# $PAGER (less when unset), and left returns to the list. alt-up and alt-down
+# move through the list in both modes.
 #
 # fzf prints the selection and exits; THIS script (whose stdin is the terminal)
 # then execs claude. Doing the resume here rather than via fzf's `become` is what
@@ -34,14 +35,15 @@ SELF="$DIR/$(basename "$src")"
 Q="${QUARRY:-}"
 [ -n "$Q" ] || { Q="$DIR/quarry"; [ -x "$Q" ] || Q="quarry"; }
 
-# Build the two-line fzf header. For a scope: the list keys, then the search
-# scopes with the active one in CAPS so the current search breadth is always
-# visible. For "pane": the keys of transcript mode.
+# Build the fzf header. For a scope: the list keys, then the search scopes with
+# the active one in CAPS so the current search breadth is always visible. For
+# "pane": the keys of transcript mode, one per line, because the list column
+# that holds the header is a quarter of the terminal wide in that mode.
 header() {
   local a b c
   case "$1" in
     pane)
-      printf 'up/down pgup/pgdn scroll · enter open in less\nleft back to the list'
+      printf 'up/down pgup/pgdn scroll\nenter open in pager\nleft back to the list\nalt-up/down other session'
       return ;;
     prompts) a=names;  b=PROMPTS; c=replies ;;
     replies) a=names;  b=prompts; c=REPLIES ;;
@@ -68,6 +70,13 @@ case "${1:-}" in
     printf '%s' "$n" > "$2"
     printf 'reload(%s --_produce %s)+transform-header(%s --_header %s)' "$SELF" "$2" "$SELF" "$2"
     exit 0 ;;
+  --_page)  # show the transcript of session $2 in $PAGER, or in less when unset.
+            # $PAGER is a shell command line, as git and man read it. less takes
+            # two options through $LESS, whichever way $PAGER starts it: -R
+            # renders the colors, and -+F keeps a transcript shorter than the
+            # screen open.
+    "$Q" cat --color always "$2" | LESS="${LESS:+$LESS }-R -+F" sh -c "${PAGER:-less}"
+    exit 0 ;;
 esac
 
 command -v fzf >/dev/null || { echo "quarry fzf: fzf is not installed (brew install fzf)" >&2; exit 127; }
@@ -81,7 +90,8 @@ trap 'rm -f "$STATE"' EXIT
 # input carries the mode: transcript mode hides it, which also stops typing from
 # refiltering the list, and each shared key asks $FZF_INPUT_STATE which of its
 # two actions applies. tab and ctrl-x act on the list, so transcript mode
-# unbinds them.
+# unbinds them. alt-up and alt-down keep moving through the list, which steps
+# transcript mode to the neighbouring session.
 DETAIL="$Q ls --color always {1}"
 TRANSCRIPT="$Q cat --color always {1}"
 # shellcheck disable=SC2016  # expanded by the shell fzf starts for each keypress
@@ -107,7 +117,8 @@ line="$(
     --bind "down:transform:$IN_PANE && echo preview-down || echo down" \
     --bind "page-up:transform:$IN_PANE && echo preview-page-up || echo page-up" \
     --bind "page-down:transform:$IN_PANE && echo preview-page-down || echo page-down" \
-    --bind "enter:transform:$IN_PANE && echo 'execute($Q cat --color always \{1} | less -R -+F)' || echo accept" \
+    --bind "enter:transform:$IN_PANE && echo 'execute($SELF --_page \{1})' || echo accept" \
+    --bind 'alt-up:up,alt-down:down' \
     --bind "tab:transform($SELF --_tab $STATE)" \
     --bind "ctrl-x:execute($Q rm {1})+reload($SELF --_produce $STATE)" \
     --bind 'ctrl-y:execute-silent(printf %s {1} | pbcopy)'

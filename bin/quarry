@@ -71,7 +71,10 @@ keys:
   enter   resume the selected session (cd to its dir, claude --resume);
           a claude.ai chat opens in the browser
   right   read the transcript in the preview pane; there, up/down and
-          pgup/pgdn scroll it, enter opens it in less, left returns to the list
+          pgup/pgdn scroll it, enter opens it in $PAGER (less when unset),
+          left returns to the list
+  alt-up, alt-down
+          move through the list, also while the pane shows a transcript
   ctrl-x  remove the selected session (quarry rm), then refresh
   ctrl-y  copy the selected session's UUID to the clipboard
   tab     widen the search scope: names -> prompts -> replies
